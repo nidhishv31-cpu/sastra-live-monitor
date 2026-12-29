@@ -18,13 +18,14 @@ const sections = [
   { id: 'codex', label: 'Codex MCP', title: 'Codex MCP', description: 'Give Codex access to the monitor’s local tools.', icon: Terminal },
 ] as const
 type Section = typeof sections[number]['id']
-const initialFilters: Filters = { view: 'Found', site: null, search: '', days: null, checked_at: null }
+const initialFilters: Filters = { view: 'Found', site: 'Homepage', search: '', days: null, checked_at: null }
 
 function App() {
   const [page, setPage] = useState<Section>('overview')
   const [state, setState] = useState<MonitorState | null>(null)
   const [timeline, setTimeline] = useState<Timeline | null>(null)
   const [filters, setFilters] = useState<Filters>(initialFilters)
+  const [selectedSite, setSelectedSite] = useState('Homepage')
   const [notice, setNotice] = useState<{ text: string; issue: boolean } | null>(null)
   const [failure, setFailure] = useState('')
   const [working, setWorking] = useState(false)
@@ -101,8 +102,13 @@ function App() {
   }
 
   function openHistory(view: View, site?: string, checkedAt?: string) {
-    setFilters({ ...initialFilters, view, site: site ?? null, checked_at: checkedAt ?? null })
+    setFilters({ ...initialFilters, view, site: site ?? selectedSite, checked_at: checkedAt ?? null })
     setPage('history')
+  }
+
+  function selectSite(site: string) {
+    setSelectedSite(site)
+    setFilters((current) => ({ ...current, site, checked_at: null }))
   }
 
   function openExternal(url: string) {
@@ -163,7 +169,8 @@ function App() {
               {state.monitoring ? 'Stop monitoring' : 'Start monitoring'}
             </button>}
         </div>
-        <Overview state={state} timeline={timeline} openHistory={openHistory} openExternal={openExternal} />
+        <Overview state={state} timeline={timeline} selectedSite={selectedSite} selectSite={selectSite}
+          openHistory={openHistory} openExternal={openExternal} />
       </>}
       {state && page === 'history' && <History sites={state.sites} filters={filters}
         changeFilters={setFilters} revision={state.revision} openExternal={openExternal} notify={notify} />}

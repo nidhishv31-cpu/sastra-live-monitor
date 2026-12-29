@@ -63,7 +63,7 @@ def build_server(store):
 
     @server.tool(annotations=read_local)
     def get_scan_schedule() -> dict[str, object]:
-        """Read the saved cron schedule and its next and last run times."""
+        """Read the saved interval or cron schedule and its next and last run times."""
         return asdict(store.schedule())
 
     @server.tool(annotations=ToolAnnotations(

@@ -1,4 +1,4 @@
-"""Cron timing and Windows Task Scheduler integration."""
+"""Recurring scan timing and Windows Task Scheduler integration."""
 
 import getpass
 import os
@@ -16,6 +16,7 @@ from croniter import croniter
 
 DEFAULT_CRON = "0 9 * * 1-5"
 DEFAULT_TIME_ZONE = "Asia/Kolkata"
+INTERVAL_UNITS = ("minutes", "hours", "days")
 TASK_NAME = f"SASTRA Live Monitor ({getpass.getuser()})"
 
 
@@ -27,21 +28,47 @@ class ScanSchedule:
     background: bool = False
     next_run_at: str | None = None
     last_run_at: str | None = None
+    interval_value: int | None = None
+    interval_unit: str = "minutes"
+
+    def cadence(self):
+        if self.interval_value is not None:
+            return "interval", self.interval_value, self.interval_unit
+        return "cron", self.expression, self.time_zone
 
     def next_after(self, now):
         """Return the first occurrence strictly after now as a UTC timestamp."""
-        fields = self.expression.split()
-        if len(self.expression) > 120 or len(fields) != 5:
-            raise ValueError("Enter five cron fields for minute, hour, day, month, and weekday.")
         try:
             zone = ZoneInfo(self.time_zone)
         except (ZoneInfoNotFoundError, ValueError) as exc:
             raise ValueError("Enter an IANA time zone, such as Asia/Kolkata or UTC.") from exc
+        if self.interval_value is not None:
+            return self.next_interval_after(now)
+        fields = self.expression.split()
+        if len(self.expression) > 120 or len(fields) != 5:
+            raise ValueError("Enter five cron fields for minute, hour, day, month, and weekday.")
         try:
             next_run = croniter(" ".join(fields), now.astimezone(zone)).get_next(datetime)
         except (ValueError, OverflowError) as exc:
             raise ValueError("This cron expression has no valid next run. Check its fields.") from exc
         return next_run.astimezone(timezone.utc).isoformat()
+
+    def next_interval_after(self, now):
+        if type(self.interval_value) is not int or self.interval_value < 1:
+            raise ValueError("Enter a whole number greater than zero.")
+        if self.interval_unit not in INTERVAL_UNITS:
+            raise ValueError("Choose minutes, hours, or days.")
+        now = now.astimezone(timezone.utc)
+        try:
+            interval = timedelta(**{self.interval_unit: self.interval_value})
+            if not self.next_run_at:
+                return (now + interval).isoformat()
+            scheduled = datetime.fromisoformat(self.next_run_at).astimezone(timezone.utc)
+            # Preserve the original cadence after wake-up or a delayed check.
+            steps = max(0, (now - scheduled) // interval + 1)
+            return (scheduled + interval * steps).isoformat()
+        except OverflowError as exc:
+            raise ValueError("Enter a shorter interval.") from exc
 
     def due(self, now):
         return self.enabled and self.next_run_at is not None and datetime.fromisoformat(self.next_run_at) <= now

@@ -14,7 +14,7 @@ import tkinter as tk
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from queue import Empty, Queue
@@ -26,7 +26,7 @@ import customtkinter as ctk
 import requests
 from bs4 import BeautifulSoup
 
-from sastra_schedule import ScanSchedule, configure_background_task
+from sastra_schedule import INTERVAL_UNITS, ScanSchedule, configure_background_task
 
 
 APP_NAME = "SASTRA Live Monitor"
@@ -204,7 +204,9 @@ class MonitorStore:
                     time_zone TEXT NOT NULL,
                     background INTEGER NOT NULL,
                     next_run_at TEXT,
-                    last_run_at TEXT
+                    last_run_at TEXT,
+                    interval_value INTEGER,
+                    interval_unit TEXT NOT NULL DEFAULT 'minutes'
                 );
                 CREATE TABLE IF NOT EXISTS scan_lease (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -231,6 +233,11 @@ class MonitorStore:
                 db.execute("UPDATE site_state SET baseline_checked_at = checked_at WHERE status = 'Online'")
             if "seen_before" not in {row["name"] for row in db.execute("PRAGMA table_info(baseline_links)")}:
                 db.execute("ALTER TABLE baseline_links ADD COLUMN seen_before INTEGER NOT NULL DEFAULT 0")
+            schedule_columns = {row["name"] for row in db.execute("PRAGMA table_info(scan_schedule)")}
+            if "interval_value" not in schedule_columns:
+                db.execute("ALTER TABLE scan_schedule ADD COLUMN interval_value INTEGER")
+            if "interval_unit" not in schedule_columns:
+                db.execute("ALTER TABLE scan_schedule ADD COLUMN interval_unit TEXT NOT NULL DEFAULT 'minutes'")
             db.executemany("INSERT OR IGNORE INTO site_state(site) VALUES (?)",
                            ((site,) for site in SITES))
             db.execute("""
@@ -271,8 +278,8 @@ class MonitorStore:
             with closing(self.connect()) as connection:
                 return self.schedule(connection)
         row = db.execute(
-            "SELECT enabled, expression, time_zone, background, next_run_at, last_run_at "
-            "FROM scan_schedule WHERE id = 1"
+            """SELECT enabled, expression, time_zone, background, next_run_at, last_run_at,
+                      interval_value, interval_unit FROM scan_schedule WHERE id = 1"""
         ).fetchone()
         if row is None:
             return ScanSchedule()
@@ -283,23 +290,23 @@ class MonitorStore:
 
     def save_schedule(self, schedule, now=None):
         now = now or datetime.now(timezone.utc)
-        next_run = schedule.next_after(now)
+        next_run = replace(schedule, next_run_at=None).next_after(now)
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             previous = self.schedule(db)
-            same_timing = (previous.enabled and previous.expression == schedule.expression
-                           and previous.time_zone == schedule.time_zone)
+            same_timing = previous.enabled and previous.cadence() == schedule.cadence()
             if same_timing and previous.next_run_at:
                 next_run = previous.next_run_at
             db.execute(
                 """INSERT INTO scan_schedule (id, enabled, expression, time_zone, background,
-                                              next_run_at, last_run_at)
-                   VALUES (1, ?, ?, ?, ?, ?, NULL)
+                                              next_run_at, last_run_at, interval_value, interval_unit)
+                   VALUES (1, ?, ?, ?, ?, ?, NULL, ?, ?)
                    ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled,
                    expression = excluded.expression, time_zone = excluded.time_zone,
-                   background = excluded.background, next_run_at = excluded.next_run_at""",
+                   background = excluded.background, next_run_at = excluded.next_run_at,
+                   interval_value = excluded.interval_value, interval_unit = excluded.interval_unit""",
                 (schedule.enabled, schedule.expression, schedule.time_zone, schedule.background,
-                 next_run if schedule.enabled else None),
+                 next_run if schedule.enabled else None, schedule.interval_value, schedule.interval_unit),
             )
             return self.schedule(db)
 
@@ -1266,24 +1273,45 @@ class ScheduleDialog(DashboardDialog):
         self.background = tk.BooleanVar(self, current.background)
         self.expression = tk.StringVar(self, current.expression)
         self.time_zone = tk.StringVar(self, current.time_zone)
+        self.timing = tk.StringVar(self, "Every" if current.interval_value is not None else "Cron expression")
+        self.interval = tk.StringVar(self, str(current.interval_value or 15))
+        self.interval_unit = tk.StringVar(self, current.interval_unit)
         self.outcome = Queue()
         self.saving = False
         self.protocol("WM_DELETE_WINDOW", self.close)
 
         self.checkbox("Enable scheduled scans", self.enabled)
+        ctk.CTkSegmentedButton(
+            self.body, values=["Every", "Cron expression"], variable=self.timing, fg_color=INSET,
+            selected_color=PALE_TEAL, selected_hover_color=TEAL_HOVER, unselected_color=INSET,
+            unselected_hover_color=CANVAS, text_color=TEXT,
+        ).pack(anchor="w", pady=(9, 0))
         fields = ctk.CTkFrame(self.body, fg_color="transparent")
         fields.pack(fill="x", pady=(9, 0))
         fields.columnconfigure((0, 1), weight=1, uniform="fields")
-        for column, (title, value) in enumerate((("Cron expression", self.expression),
-                                                 ("IANA time zone", self.time_zone))):
-            label(fields, title, bold=True).grid(row=0, column=column, sticky="w", padx=(0, 9))
-            ctk.CTkEntry(fields, textvariable=value, fg_color=SURFACE, text_color=TEXT,
-                         border_color=LINE, height=34).grid(row=1, column=column, sticky="ew", padx=(0, 9))
-        label(self.body, "Minute, hour, day of month, month, day of week", color=MUTED).pack(anchor="w")
-        presets = ctk.CTkFrame(self.body, fg_color="transparent")
-        presets.pack(fill="x", pady=(4, 7))
+        self.timing_label = label(fields, "Cron expression", bold=True)
+        self.timing_label.grid(row=0, column=0, sticky="w", padx=(0, 9))
+        self.cron_entry = ctk.CTkEntry(fields, textvariable=self.expression, fg_color=SURFACE,
+                                      text_color=TEXT, border_color=LINE, height=34)
+        self.cron_entry.grid(row=1, column=0, sticky="ew", padx=(0, 9))
+        self.interval_fields = ctk.CTkFrame(fields, fg_color="transparent")
+        self.interval_fields.grid(row=1, column=0, sticky="ew", padx=(0, 9))
+        ctk.CTkEntry(self.interval_fields, textvariable=self.interval, fg_color=SURFACE,
+                     text_color=TEXT, border_color=LINE, width=65, height=34).pack(side="left", padx=(0, 6))
+        ctk.CTkOptionMenu(
+            self.interval_fields, variable=self.interval_unit, values=list(INTERVAL_UNITS),
+            fg_color=INSET, button_color=LINE, text_color=TEXT, height=34,
+        ).pack(side="left", fill="x", expand=True)
+        label(fields, "IANA time zone", bold=True).grid(row=0, column=1, sticky="w")
+        ctk.CTkEntry(fields, textvariable=self.time_zone, fg_color=SURFACE, text_color=TEXT,
+                     border_color=LINE, height=34).grid(row=1, column=1, sticky="ew")
+        self.timing_help = label(fields, color=MUTED)
+        self.timing_help.grid(row=2, column=0, columnspan=2, sticky="w")
+        self.presets = ctk.CTkFrame(fields, fg_color="transparent")
+        self.presets.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(4, 7))
+        fields.rowconfigure(3, minsize=native_pixels(self, 40))
         for title, expression in (("Every hour", "0 * * * *"), ("Weekdays at 09:00", "0 9 * * 1-5")):
-            control = DashboardButton(presets, title, lambda value=expression: self.expression.set(value),
+            control = DashboardButton(self.presets, title, lambda value=expression: self.expression.set(value),
                                       background=INSET)
             control.pack(side="left", padx=(0, 6))
         self.checkbox("Run when the app is closed", self.background)
@@ -1299,10 +1327,26 @@ class ScheduleDialog(DashboardDialog):
         self.save_button = DashboardButton(actions, "Save schedule", self.save, background=PALE_TEAL)
         self.save_button.pack(side="right")
         DashboardButton(actions, "Cancel", self.close, background=INSET).pack(side="right", padx=(0, 8))
-        for value in (self.expression, self.time_zone, self.enabled):
+        for value in (self.expression, self.time_zone, self.enabled, self.interval, self.interval_unit):
             value.trace_add("write", self.refresh_preview)
-        self.refresh_preview()
+        self.timing.trace_add("write", self.refresh_timing)
+        self.refresh_timing()
         self.show()
+
+    def refresh_timing(self, *_args):
+        if self.timing.get() == "Every":
+            self.cron_entry.grid_remove()
+            self.presets.grid_remove()
+            self.interval_fields.grid()
+            self.timing_label.configure(text="Every")
+            self.timing_help.configure(text="Enter a whole number and choose a unit.")
+        else:
+            self.interval_fields.grid_remove()
+            self.cron_entry.grid()
+            self.presets.grid()
+            self.timing_label.configure(text="Cron expression")
+            self.timing_help.configure(text="Minute, hour, day of month, month, day of week")
+        self.refresh_preview()
 
     def checkbox(self, text, variable):
         surface, text_color, focus = map(native_color, (SURFACE, TEXT, FOCUS))
@@ -1315,8 +1359,15 @@ class ScheduleDialog(DashboardDialog):
         check.pack(anchor="w", pady=(6, 0))
 
     def settings(self):
+        interval = None
+        if self.timing.get() == "Every":
+            try:
+                interval = int(self.interval.get())
+            except ValueError:
+                interval = 0
         return ScanSchedule(self.enabled.get(), " ".join(self.expression.get().split()),
-                            self.time_zone.get().strip(), self.background.get())
+                            self.time_zone.get().strip(), self.background.get(), interval_value=interval,
+                            interval_unit=self.interval_unit.get())
 
     def refresh_preview(self, *_args):
         if self.saving:

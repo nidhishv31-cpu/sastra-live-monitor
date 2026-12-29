@@ -1,6 +1,9 @@
-import { useMemo, useState } from 'react'
-import { Activity, ArrowUpRight, ChevronRight, Clock3, Globe2, Minus, Plus, Radio } from 'lucide-react'
-import { clockTime, formatTime, statusTone, type MonitorState, type Sample, type Site, type Timeline, type View } from './model'
+import { useEffect, useMemo, useState } from 'react'
+import { Activity, ArrowUpRight, ChevronRight, Clock3, Globe2, ListFilter, Minus, Plus } from 'lucide-react'
+import {
+  clockTime, formatTime, request, statusTone, type LinkPage, type MonitorState,
+  type Sample, type Site, type Timeline, type View,
+} from './model'
 
 const BUCKETS = 24
 type OpenHistory = (view: View, site?: string, checkedAt?: string) => void
@@ -29,27 +32,99 @@ function visibleStatus(site: Site, state: MonitorState) {
   return site.status
 }
 
-export function Overview({ state, timeline, openHistory, openExternal }: {
-  state: MonitorState
-  timeline: Timeline | null
+const visibleChanges = 5
+
+function SiteScanChanges({ site, checkedAt, status, openHistory, openExternal }: {
+  site: string
+  checkedAt: string | null
+  status: string | null
   openHistory: OpenHistory
   openExternal: (url: string) => void
 }) {
-  const [selectedSite, setSelectedSite] = useState('Homepage')
+  const [changes, setChanges] = useState<{ Added: LinkPage; Removed: LinkPage } | null>(null)
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    if (!checkedAt || status !== 'Online') return
+    let current = true
+    const filters = { site, checked_at: checkedAt }
+    Promise.all([
+      request<LinkPage>('history', { ...filters, view: 'Added' }),
+      request<LinkPage>('history', { ...filters, view: 'Removed' }),
+    ]).then(([Added, Removed]) => {
+      if (current) setChanges({ Added, Removed })
+    }).catch(() => {
+      if (current) setFailed(true)
+    })
+    return () => { current = false }
+  }, [site, checkedAt, status])
+
+  const empty = !checkedAt ? 'Run a scan to see changes for this website.'
+    : status !== 'Online' ? 'This check failed. The saved links will be compared after the next successful scan.'
+      : failed ? 'Could not load changes for this check.' : null
+
+  return <section className="surface site-changes" aria-label={`${site} scan changes`}>
+    <header className="section-head">
+      <div>
+        <h2><ListFilter size={17} /> {site} changes</h2>
+        {checkedAt && <p>Check from <time dateTime={checkedAt}>{formatTime(checkedAt)}</time></p>}
+      </div>
+      <button type="button" className="text-button" onClick={() => openHistory('Added', site)}>
+        Site history <ChevronRight size={16} />
+      </button>
+    </header>
+    {empty ? <p className="empty-line">{empty}</p> : <div className="change-columns" aria-busy={!changes}>
+      {(['Added', 'Removed'] as const).map((view) => {
+        const result = changes?.[view]
+        const added = view === 'Added'
+        return <section key={view} className="change-column" aria-label={`${view} links`}>
+          <header className={`change-heading ${added ? 'change-added' : 'change-removed'}`}>
+            {added ? <Plus size={16} /> : <Minus size={16} />}
+            <h3>{view}</h3>
+            {result && <span>{result.total.toLocaleString()}</span>}
+          </header>
+          {!result ? <p className="change-empty">Loading changes…</p>
+            : result.links.length ? <ul className="change-list">
+              {result.links.slice(0, visibleChanges).map((link, index) => <li key={`${link.url}-${index}`}>
+                <button type="button" className="table-link" onClick={() => openExternal(link.url)}>
+                  <span><strong>{link.label || link.url}</strong><small>{link.url}</small></span>
+                  <ArrowUpRight size={14} />
+                </button>
+              </li>)}
+            </ul> : <p className="change-empty">No links {view.toLowerCase()} in this check.</p>}
+          {result && result.total > visibleChanges && checkedAt &&
+            <button type="button" className="text-button" onClick={() => openHistory(view, site, checkedAt)}>
+              View all {result.total.toLocaleString()} {view.toLowerCase()} <ChevronRight size={15} />
+            </button>}
+        </section>
+      })}
+    </div>}
+  </section>
+}
+
+export function Overview({ state, timeline, selectedSite, selectSite, openHistory, openExternal }: {
+  state: MonitorState
+  timeline: Timeline | null
+  selectedSite: string
+  selectSite: (site: string) => void
+  openHistory: OpenHistory
+  openExternal: (url: string) => void
+}) {
   const [selectedCheck, setSelectedCheck] = useState<Sample | null>(null)
   const [selectedBucket, setSelectedBucket] = useState<Sample[]>([])
   const { start, end, sites } = useMemo(() => hourBuckets(timeline), [timeline])
   const site = state.sites.find((item) => item.site === selectedSite) ?? state.sites[0]
-  const latest = [...(timeline?.samples ?? [])].reverse().find((sample) => sample.site === site?.site)
+  const latest = timeline?.samples.findLast((sample) =>
+    sample.site === site?.site && sample.checked_at === site.checked_at)
   const inspected = selectedCheck ?? latest
   const response = inspected ? inspected.response_ms : site?.response_ms
   const httpCode = inspected ? inspected.http_code : site?.http_code
-  const recent = (timeline?.samples ?? []).slice(-5).reverse()
+  const checkedAt = selectedCheck?.checked_at ?? site?.checked_at ?? null
+  const checkedStatus = selectedCheck?.status ?? site?.status ?? null
   const online = state.sites.filter((item) => item.status === 'Online').length
   const checked = state.sites.filter((item) => item.status).length
 
   function inspect(sample: Sample, bucket: Sample[] = []) {
-    setSelectedSite(sample.site)
+    selectSite(sample.site)
     setSelectedCheck(sample)
     setSelectedBucket(bucket)
   }
@@ -68,8 +143,9 @@ export function Overview({ state, timeline, openHistory, openExternal }: {
           {state.sites.map((item) => {
             const buckets = sites.get(item.site) ?? Array.from({ length: BUCKETS }, () => [])
             return <div className={`timeline-row ${site?.site === item.site ? 'current' : ''}`} key={item.site}>
-              <button type="button" className="site-name" onClick={() => {
-                setSelectedSite(item.site)
+              <button type="button" className="site-name" aria-pressed={site?.site === item.site}
+                onClick={() => {
+                selectSite(item.site)
                 setSelectedCheck(null)
                 setSelectedBucket([])
               }}>
@@ -157,23 +233,7 @@ export function Overview({ state, timeline, openHistory, openExternal }: {
         </div>
       </section>
     </div>
-    <section className="surface recent" aria-label="Recent checks">
-      <header className="section-head">
-        <div><h2><Radio size={17} /> Recent checks</h2></div>
-        <button type="button" className="text-button" onClick={() => openHistory('Added')}>
-          Link history <ChevronRight size={16} />
-        </button>
-      </header>
-      {recent.length ? <div className="recent-list">
-        {recent.map((sample) => <button key={sample.id} type="button" className="recent-item" onClick={() => inspect(sample)}>
-          <Status status={sample.status} />
-          <strong>{sample.site}</strong>
-          <span>{sample.status !== 'Online' ? 'Links unavailable'
-            : sample.added || sample.removed ? `+${sample.added} / −${sample.removed} links` : 'No link changes'}</span>
-          <time dateTime={sample.checked_at}>{formatTime(sample.checked_at)}</time>
-          <ChevronRight size={15} />
-        </button>)}
-      </div> : <p className="empty-line">Run a scan to start recording website activity.</p>}
-    </section>
+    {site && <SiteScanChanges key={`${site.site}:${checkedAt ?? ''}`} site={site.site} checkedAt={checkedAt}
+      status={checkedStatus} openHistory={openHistory} openExternal={openExternal} />}
   </>
 }

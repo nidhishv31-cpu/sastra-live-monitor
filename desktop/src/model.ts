@@ -26,11 +26,14 @@ export type Sample = {
   removed: number
 }
 
+export type IntervalUnit = 'minutes' | 'hours' | 'days'
 export type ScheduleDraft = {
   enabled: boolean
   expression: string
   time_zone: string
   background: boolean
+  interval_value: number | null
+  interval_unit: IntervalUnit
 }
 
 export type Schedule = ScheduleDraft & {

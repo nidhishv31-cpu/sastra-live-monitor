@@ -194,13 +194,21 @@ class StoreTests(unittest.TestCase):
                     id INTEGER PRIMARY KEY, site TEXT NOT NULL REFERENCES site_state(site),
                     kind TEXT NOT NULL, checked_at TEXT NOT NULL, label TEXT NOT NULL, url TEXT NOT NULL
                 );
+                CREATE TABLE scan_schedule (
+                    id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL, expression TEXT NOT NULL,
+                    time_zone TEXT NOT NULL, background INTEGER NOT NULL, next_run_at TEXT, last_run_at TEXT
+                );
             """)
             db.execute("INSERT INTO site_state VALUES ('Homepage', 1, ?, 'Online', '', 200, 125, 1)",
                        (STAMP,))
             db.execute("INSERT INTO baseline_links VALUES ('Homepage', ?, ?)", NOTICE)
             db.execute("INSERT INTO link_changes VALUES (1, 'Homepage', 'Removed', ?, ?, ?)",
                        (STAMP, *RESULTS))
+            db.execute("INSERT INTO scan_schedule VALUES (1, 1, '0 9 * * 1-5', 'UTC', 0, ?, NULL)", (STAMP,))
         upgraded = MonitorStore(path)
+        self.assertEqual(upgraded.schedule(), ScanSchedule(
+            enabled=True, expression='0 9 * * 1-5', time_zone='UTC', next_run_at=STAMP,
+        ))
         rows, count = upgraded.history("Found", "Homepage", "", None)
         self.assertEqual((count, rows[0]["checked_at"], rows[0]["url"]), (1, STAMP, NOTICE[1]))
         self.assertEqual(upgraded.history("Removed", "Homepage", "", None)[1], 1)
@@ -221,6 +229,35 @@ class StoreTests(unittest.TestCase):
                 self.store.save_schedule(invalid, now=friday)
         self.assertEqual(self.store.schedule(), saved)
 
+    def test_numbered_interval_keeps_its_cadence_after_a_missed_run(self):
+        now = datetime(2026, 12, 25, 0, 58, tzinfo=timezone.utc)
+        schedule = ScanSchedule(enabled=True, background=True, interval_value=7, interval_unit="minutes")
+        saved = self.store.save_schedule(schedule, now=now)
+        self.assertEqual(saved.next_run_at, "2026-12-25T01:05:00+00:00")
+        other = MonitorStore(self.store.path)
+        late = now + timedelta(minutes=15)
+        self.assertEqual(other.schedule(), saved)
+        token = other.claim_scan(scheduled=True, background=True, now=late)
+        self.assertIsNotNone(token)
+        other.release_scan(token)
+        advanced = self.store.schedule()
+        self.assertEqual(advanced.last_run_at, late.isoformat())
+        self.assertEqual(advanced.next_run_at, "2026-12-25T01:19:00+00:00")
+        self.assertIsNone(self.store.claim_scan(scheduled=True, now=late))
+        redisplayed = self.store.save_schedule(replace(schedule, time_zone="UTC"), now=late)
+        self.assertEqual(redisplayed.next_run_at, advanced.next_run_at)
+        changed = self.store.save_schedule(replace(redisplayed, interval_value=2, interval_unit="hours"), now=late)
+        self.assertEqual(changed.next_run_at, "2026-12-25T03:13:00+00:00")
+
+    def test_intervals_support_elapsed_hours_and_days_and_validate_whole_numbers(self):
+        now = datetime(2026, 3, 7, 16, tzinfo=timezone.utc)
+        schedule = ScanSchedule(enabled=True, interval_value=2, interval_unit="days", time_zone="America/New_York")
+        self.assertEqual(schedule.next_after(now), "2026-03-09T16:00:00+00:00")
+        for invalid in (replace(schedule, interval_value=0), replace(schedule, interval_value=1.5),
+                        replace(schedule, interval_value=True), replace(schedule, interval_unit="seconds"),
+                        replace(schedule, interval_value=9999999999999)):
+            with self.subTest(settings=invalid), self.assertRaises(ValueError):
+                self.store.save_schedule(invalid, now=now)
     def test_timeline_samples_keep_scan_metrics_and_link_counts(self):
         later = "2026-01-02T03:06:05+00:00"
         failed = "2026-01-02T03:08:05+00:00"
@@ -349,13 +386,15 @@ class DashboardTests(unittest.TestCase):
                     dialog = ScheduleDialog(app)
                     dialog.expression.set("invalid")
                     self.assertEqual(dialog.save_button.cget("state"), "disabled")
-                    dialog.expression.set("0 * * * *")
+                    dialog.timing.set("Every")
+                    dialog.interval.set("7")
                     dialog.enabled.set(True)
                     dialog.save_button.invoke()
                     self.wait_for(app, lambda: app.scan_schedule.enabled)
                     self.assertEqual(app.toggle_button.cget("state"), "disabled")
                     self.assertEqual(app.scan_button.cget("state"), "normal")
-                    self.assertEqual(store.schedule().expression, "0 * * * *")
+                    self.assertEqual(store.schedule().interval_value, 7)
+                    self.assertEqual(store.schedule().interval_unit, "minutes")
             finally:
                 gate.set()
                 app.close()

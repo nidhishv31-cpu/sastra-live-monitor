@@ -37,17 +37,19 @@ On a fresh installation the app opens paused. Select **Start monitoring** for an
 
 Use the moon or sun button in the top-right corner to switch themes. The app remembers your choice.
 
-On **Overview**, select a bar in the 24-hour activity timeline or a row in **Recent checks** to inspect that scan. Select its added or removed count to open the links from that check. The timeline starts with the most recent saved status for each website when you first upgrade.
+On **Overview**, select a website name to see the separate **Added** and **Removed** lists from its latest check. Select a bar in the 24-hour timeline to see that website’s changes from an earlier check. Select an added or removed count to open the full list for that check. The timeline starts with the most recent saved status for each website when you first upgrade.
 
 ## Schedule scans
 
 1. Select **Schedule** in the sidebar and turn on **Enable scheduled scans**.
-2. Pick a preset or enter a five-field cron expression. For example, `0 9 * * 1-5` runs at 09:00 Monday through Friday, and `*/15 * * * *` runs every 15 minutes.
-3. Enter an IANA time zone such as `Asia/Kolkata`, `America/New_York`, or `UTC`. Check the next-run preview and select **Save schedule**.
+2. Select **Every**, enter a whole number, and choose **Minutes**, **Hours**, or **Days**. For example, enter `7` and select **Minutes**.
+3. Set the time zone for the preview and select **Save schedule**.
+
+For calendar times, select **Cron expression**. For example, `0 9 * * 1-5` runs at 09:00 Monday through Friday in the selected IANA time zone. With **Every**, days are elapsed periods of 24 hours, and the first scan runs after the interval you enter.
 
 The saved schedule replaces the 120-second cycle until you disable it. **Scan now** remains available. To pause scheduled scans, clear **Enable scheduled scans** and save.
 
-For background scans, check **Run when the app is closed**. The app registers a task under your Windows account. Your PC must be awake and you must be signed in. After a missed run, the next available check runs once and resumes the cron schedule. With the background option off, scheduled checks run while the app is open. [Windows Task Scheduler documentation](https://learn.microsoft.com/en-us/windows/win32/taskschd/time-trigger-example--xml-)
+For background scans, check **Run when the app is closed**. The app registers a task under your Windows account. Your PC must be awake and you must be signed in. After a missed run, the next available check runs once and resumes the schedule. With the background option off, scheduled checks run while the app is open. [Windows Task Scheduler documentation](https://learn.microsoft.com/en-us/windows/win32/taskschd/time-trigger-example--xml-)
 
 ## Connect to Codex over MCP
 
@@ -71,7 +73,7 @@ Start a new Codex session. Try “Show the latest SASTRA website status” or �
 | --- | --- |
 | `get_website_status` | Reads the most recent check for each website. |
 | `list_links` | Reads Found, Added, Removed, or Unchanged links with optional website, search, and time filters. |
-| `get_scan_schedule` | Reads the saved cron schedule and its last and next run. |
+| `get_scan_schedule` | Reads the saved interval or cron schedule and its last and next run. |
 | `scan_now` | Starts one check and saves the results. It may send Windows notifications. |
 
 ## History and alerts

@@ -87,7 +87,7 @@ class DesktopMonitor:
     def set_monitoring(self, enabled):
         with self.lock:
             if enabled and self.store.schedule().enabled:
-                raise ValueError("Disable the cron schedule to start 120-second monitoring.")
+                raise ValueError("Disable the saved schedule to start 120-second monitoring.")
             self.monitoring = enabled
             if enabled:
                 self.interval_deadline = time.monotonic()
@@ -138,12 +138,18 @@ class DesktopMonitor:
         write_csv(path, rows)
         return len(rows)
 
-    def schedule_settings(self, enabled, expression, time_zone, background):
-        return ScanSchedule(bool(enabled), " ".join(expression.split()), time_zone.strip(), bool(background))
+    def schedule_settings(self, enabled, expression, time_zone, background,
+                          interval_value=None, interval_unit="minutes"):
+        return ScanSchedule(bool(enabled), " ".join(expression.split()), time_zone.strip(), bool(background),
+                            interval_value=interval_value, interval_unit=interval_unit)
 
     def preview_schedule(self, **settings):
         schedule = self.schedule_settings(**settings)
-        return schedule.next_after(datetime.now(timezone.utc))
+        next_run = schedule.next_after(datetime.now(timezone.utc))
+        saved = self.store.schedule()
+        if schedule.enabled and saved.enabled and saved.cadence() == schedule.cadence() and saved.next_run_at:
+            return saved.next_run_at
+        return next_run
 
     def save_schedule(self, **settings):
         self.preview_schedule(**settings)
