@@ -28,7 +28,8 @@ function hourBuckets(timeline: Timeline | null) {
 
 function visibleStatus(site: Site, state: MonitorState) {
   if (state.scanErrors[site.site]) return 'App error'
-  if (state.scanStarted && (!site.checked_at || site.checked_at < state.scanStarted)) return 'Checking'
+  if (state.scanStarted && state.scanSites.includes(site.site)
+    && (!site.checked_at || site.checked_at < state.scanStarted)) return 'Checking'
   return site.status
 }
 

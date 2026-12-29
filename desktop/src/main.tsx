@@ -117,7 +117,7 @@ function App() {
 
   const mode = state?.scanStarted ? 'Scan in progress' : state?.schedule.enabled ? 'Schedule active'
     : state?.monitoring ? 'Monitoring active' : 'Monitoring paused'
-  const timing = state?.scanStarted ? 'Checking all three websites'
+  const timing = state?.scanStarted ? `Checking ${state.scanSites.join(', ')}`
     : state?.schedule.enabled ? `Next ${formatTime(state.schedule.next_run_at)}`
       : state?.monitoring ? `Next scan in ${countdown(state.intervalRemaining)}`
         : state ? `Automatic checks every ${state.interval} seconds` : 'Connecting to Python'
@@ -174,7 +174,7 @@ function App() {
       </>}
       {state && page === 'history' && <History sites={state.sites} filters={filters}
         changeFilters={setFilters} revision={state.revision} openExternal={openExternal} notify={notify} />}
-      {state && page === 'schedule' && <ScheduleSettings schedule={state.schedule}
+      {state && page === 'schedule' && <ScheduleSettings schedule={state.schedule} sites={state.sites} interval={state.interval}
         saved={(schedule) => setState((current) => current ? { ...current, schedule } : current)} notify={notify} />}
       {state && page === 'codex' && <CodexSettings notify={notify} />}
     </main>

@@ -42,12 +42,14 @@ On **Overview**, select a website name to see the separate **Added** and **Remov
 ## Schedule scans
 
 1. Select **Schedule** in the sidebar and turn on **Enable scheduled scans**.
-2. Select **Every**, enter a whole number, and choose **Minutes**, **Hours**, or **Days**. For example, enter `7` and select **Minutes**.
+2. Pick **By website** to give each site its own interval. For example, set **Homepage** to **5 minutes** and **Exam Results** to **2 minutes**. Use the switch beside each site to include it in scheduled scans. To use one interval for all three sites, select **Every**.
 3. Set the time zone for the preview and select **Save schedule**.
 
-For calendar times, select **Cron expression**. For example, `0 9 * * 1-5` runs at 09:00 Monday through Friday in the selected IANA time zone. With **Every**, days are elapsed periods of 24 hours, and the first scan runs after the interval you enter.
+Intervals accept a whole number in **Minutes**, **Hours**, or **Days**. With **By website**, each website shows its own next run, and scheduled checks scan only the websites that are due. If multiple websites are due together, they run in parallel. A day is an elapsed period of 24 hours, and the first scan runs after the interval you enter.
 
-The saved schedule replaces the 120-second cycle until you disable it. **Scan now** remains available. To pause scheduled scans, clear **Enable scheduled scans** and save.
+For a shared schedule at calendar times, select **Cron expression**. For example, `0 9 * * 1-5` runs at 09:00 Monday through Friday in the selected IANA time zone.
+
+The saved schedule replaces the 120-second cycle until you disable it. **Scan now** checks all three websites. To pause scheduled scans, clear **Enable scheduled scans** and save.
 
 For background scans, check **Run when the app is closed**. The app registers a task under your Windows account. Your PC must be awake and you must be signed in. After a missed run, the next available check runs once and resumes the schedule. With the background option off, scheduled checks run while the app is open. [Windows Task Scheduler documentation](https://learn.microsoft.com/en-us/windows/win32/taskschd/time-trigger-example--xml-)
 
@@ -73,7 +75,7 @@ Start a new Codex session. Try “Show the latest SASTRA website status” or �
 | --- | --- |
 | `get_website_status` | Reads the most recent check for each website. |
 | `list_links` | Reads Found, Added, Removed, or Unchanged links with optional website, search, and time filters. |
-| `get_scan_schedule` | Reads the saved interval or cron schedule and its last and next run. |
+| `get_scan_schedule` | Reads the saved schedule, including each website's next and last runs when using **By website**. |
 | `scan_now` | Starts one check and saves the results. It may send Windows notifications. |
 
 ## History and alerts

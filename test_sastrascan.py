@@ -18,7 +18,7 @@ from sastrascan import (
     INTERVAL, MAX_PAGE_BYTES, SCAN_CONTROL, SITES, SURFACE, TEXT,
     MonitorApp, MonitorStore, ScanResult, ScheduleDialog, run_scheduled_check, scan_site, write_csv,
 )
-from sastra_schedule import ScanSchedule
+from sastra_schedule import ScanSchedule, SiteInterval
 
 
 STAMP = "2026-01-02T03:04:05+00:00"
@@ -258,6 +258,87 @@ class StoreTests(unittest.TestCase):
                         replace(schedule, interval_value=9999999999999)):
             with self.subTest(settings=invalid), self.assertRaises(ValueError):
                 self.store.save_schedule(invalid, now=now)
+
+    def test_per_website_intervals_only_claim_due_sites_and_keep_independent_cadences(self):
+        now = datetime(2026, 12, 25, tzinfo=timezone.utc)
+        settings = ScanSchedule(
+            enabled=True, by_website=True, background=True,
+            site_intervals=(SiteInterval("PWI", False, 2), SiteInterval("Homepage", True, 5),
+                            SiteInterval("Exam Results", True, 2)),
+        )
+        self.store.save_schedule(settings, now=now)
+        reopened = MonitorStore(self.store.path)
+        self.assertEqual(reopened.schedule().next_run_at, "2026-12-25T00:02:00+00:00")
+        self.assertIsNone(reopened.claim_scan(scheduled=True, now=now + timedelta(minutes=1)))
+        for minute, expected in ((2, ("Exam Results",)), (4, ("Exam Results",)),
+                                 (5, ("Homepage",)), (10, ("Homepage", "Exam Results"))):
+            with self.subTest(minute=minute):
+                current = now + timedelta(minutes=minute)
+                claim = reopened.claim_scan(scheduled=True, background=True, now=current)
+                self.assertIsNotNone(claim)
+                self.assertEqual(claim.sites, expected)
+                self.assertIsNone(self.store.claim_scan(scheduled=True, now=current))
+                reopened.release_scan(claim)
+        saved = self.store.schedule()
+        by_site = {entry.site: entry for entry in saved.site_intervals}
+        self.assertIsNone(by_site["PWI"].next_run_at)
+        self.assertEqual(by_site["Homepage"].next_run_at, "2026-12-25T00:15:00+00:00")
+        self.assertEqual(by_site["Exam Results"].next_run_at, "2026-12-25T00:12:00+00:00")
+        manual = self.store.claim_scan(now=now + timedelta(minutes=11))
+        self.assertEqual(manual.sites, tuple(SITES))
+        self.store.release_scan(manual)
+        self.assertEqual(self.store.schedule(), saved)
+        updated = replace(saved, site_intervals=tuple(
+            replace(entry, interval_value=7) if entry.site == "Homepage" else entry
+            for entry in saved.site_intervals
+        ))
+        changed = self.store.save_schedule(updated, now=now + timedelta(minutes=11))
+        by_site = {entry.site: entry for entry in changed.site_intervals}
+        self.assertEqual(by_site["Homepage"].next_run_at, "2026-12-25T00:18:00+00:00")
+        self.assertEqual(by_site["Exam Results"].next_run_at, "2026-12-25T00:12:00+00:00")
+
+    def test_background_worker_scans_only_the_due_website(self):
+        now = datetime.now(timezone.utc)
+        self.store.save_schedule(
+            ScanSchedule(enabled=True, by_website=True, background=True,
+                         site_intervals=(SiteInterval("PWI", False, 2), SiteInterval("Homepage", True, 5),
+                                         SiteInterval("Exam Results", True, 2))),
+            now=now - timedelta(minutes=3),
+        )
+        with patch("sastrascan.scan_site", return_value=online("Exam Results", RESULTS)) as scan:
+            self.assertTrue(run_scheduled_check(self.store))
+            scan.assert_called_once_with("Exam Results", SITES["Exam Results"])
+        self.assertIsNone(self.store.states()["Homepage"]["checked_at"])
+        self.assertEqual(self.store.states()["Exam Results"]["status"], "Online")
+
+    def test_desktop_worker_reports_only_due_websites_as_scanning(self):
+        now = datetime.now(timezone.utc)
+        self.store.save_schedule(
+            ScanSchedule(enabled=True, by_website=True,
+                         site_intervals=(SiteInterval("PWI", False, 2), SiteInterval("Homepage", True, 5),
+                                         SiteInterval("Exam Results", True, 2))),
+            now=now - timedelta(minutes=3),
+        )
+        monitor = DesktopMonitor(self.store)
+        completed = threading.Event()
+
+        def check(site, _url):
+            completed.wait(5)
+            return online(site, RESULTS)
+
+        try:
+            with patch("sastrascan.scan_site", side_effect=check) as scan:
+                try:
+                    self.assertTrue(monitor.start_scan(scheduled=True))
+                    self.assertEqual(monitor.state()["scanSites"], ("Exam Results",))
+                finally:
+                    completed.set()
+                    if monitor.scan_thread:
+                        monitor.scan_thread.join(5)
+                scan.assert_called_once_with("Exam Results", SITES["Exam Results"])
+            self.assertEqual(monitor.state()["scanSites"], ())
+        finally:
+            monitor.close()
     def test_timeline_samples_keep_scan_metrics_and_link_counts(self):
         later = "2026-01-02T03:06:05+00:00"
         failed = "2026-01-02T03:08:05+00:00"

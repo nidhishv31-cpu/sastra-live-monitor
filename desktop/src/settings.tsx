@@ -1,28 +1,59 @@
 import { useEffect, useState } from 'react'
 import { CalendarClock, Check, Clipboard, Clock3, Code2, Laptop, Terminal } from 'lucide-react'
-import { errorMessage, formatTime, request, type CodexSetup, type IntervalUnit, type Schedule, type ScheduleDraft } from './model'
+import {
+  errorMessage, formatTime, request, type CodexSetup, type IntervalUnit, type Schedule, type ScheduleDraft,
+  type Site, type WebsiteIntervalDraft,
+} from './model'
 
-type ScheduleForm = Omit<ScheduleDraft, 'interval_value'> & {
-  mode: 'interval' | 'cron'
+type WebsiteIntervalForm = Omit<WebsiteIntervalDraft, 'interval_value'> & { interval: string }
+type ScheduleForm = Omit<ScheduleDraft, 'interval_value' | 'by_website' | 'site_intervals'> & {
+  mode: 'interval' | 'cron' | 'by_website'
   interval: string
+  sites: WebsiteIntervalForm[]
 }
 
-function scheduleSettings({ mode, interval, ...fields }: ScheduleForm): ScheduleDraft {
-  const count = Number(interval)
-  return { ...fields, interval_value: mode === 'cron' ? null : Number.isSafeInteger(count) ? count : 0 }
+const unitOptions = [
+  <option key="minutes" value="minutes">Minutes</option>,
+  <option key="hours" value="hours">Hours</option>,
+  <option key="days" value="days">Days</option>,
+]
+
+function wholeNumber(value: string) {
+  const count = Number(value)
+  return Number.isSafeInteger(count) ? count : 0
 }
 
-export function ScheduleSettings({ schedule, saved, notify }: {
+function scheduleSettings({ mode, interval, sites, ...fields }: ScheduleForm): ScheduleDraft {
+  return {
+    ...fields,
+    interval_value: mode === 'interval' ? wholeNumber(interval) : null,
+    by_website: mode === 'by_website',
+    site_intervals: mode === 'by_website'
+      ? sites.map(({ interval: amount, ...site }) => ({ ...site, interval_value: wholeNumber(amount) })) : [],
+  }
+}
+
+export function ScheduleSettings({ schedule, sites, interval, saved, notify }: {
   schedule: Schedule
+  sites: Site[]
+  interval: number
   saved: (value: Schedule) => void
   notify: (text: string, issue?: boolean) => void
 }) {
   const [draft, setDraft] = useState<ScheduleForm>(() => ({
     enabled: schedule.enabled, expression: schedule.expression,
     time_zone: schedule.time_zone, background: schedule.background,
-    mode: schedule.interval_value != null ? 'interval' : 'cron',
+    mode: schedule.by_website ? 'by_website' : schedule.interval_value != null ? 'interval' : 'cron',
     interval: String(schedule.interval_value ?? 15),
     interval_unit: schedule.interval_unit ?? 'minutes',
+    sites: sites.map(({ site }) => {
+      const savedSite = schedule.site_intervals.find((item) => item.site === site)
+      return {
+        site, enabled: savedSite?.enabled ?? true,
+        interval: String(savedSite?.interval_value ?? interval / 60),
+        interval_unit: savedSite?.interval_unit ?? 'minutes',
+      }
+    }),
   }))
   const [preview, setPreview] = useState<string | null>(null)
   const [error, setError] = useState('')
@@ -32,7 +63,7 @@ export function ScheduleSettings({ schedule, saved, notify }: {
   useEffect(() => {
     let current = true
     const timer = setTimeout(() => {
-      request<string>('previewSchedule', scheduleSettings(draft))
+      request<string | null>('previewSchedule', scheduleSettings(draft))
         .then((value) => { if (current) { setPreview(value); setError('') } })
         .catch((failure) => { if (current) { setPreview(null); setError(errorMessage(failure)) } })
         .finally(() => { if (current) setValidating(false) })
@@ -43,6 +74,10 @@ export function ScheduleSettings({ schedule, saved, notify }: {
   function edit(patch: Partial<ScheduleForm>) {
     setValidating(true)
     setDraft({ ...draft, ...patch })
+  }
+
+  function editSite(site: string, patch: Partial<WebsiteIntervalForm>) {
+    edit({ sites: draft.sites.map((row) => row.site === site ? { ...row, ...patch } : row) })
   }
 
   async function save(event: React.FormEvent) {
@@ -59,6 +94,11 @@ export function ScheduleSettings({ schedule, saved, notify }: {
     }
   }
 
+  const timeZone = <label>IANA time zone
+    <input value={draft.time_zone} maxLength={100} placeholder="Asia/Kolkata"
+      onChange={(event) => edit({ time_zone: event.target.value })} />
+  </label>
+
   return <div className="settings-grid">
     <form className="surface settings-panel" onSubmit={save}>
       <header className="section-head"><div><h2><CalendarClock size={20} /> Recurring scans</h2>
@@ -70,12 +110,45 @@ export function ScheduleSettings({ schedule, saved, notify }: {
         </label>
         <div className="schedule-mode">
           <div className="view-tabs" role="group" aria-label="Schedule type">
+            <button type="button" className={`view-tab ${draft.mode === 'by_website' ? 'active' : ''}`}
+              aria-pressed={draft.mode === 'by_website'} onClick={() => edit({ mode: 'by_website' })}>By website</button>
             <button type="button" className={`view-tab ${draft.mode === 'interval' ? 'active' : ''}`}
               aria-pressed={draft.mode === 'interval'} onClick={() => edit({ mode: 'interval' })}>Every</button>
             <button type="button" className={`view-tab ${draft.mode === 'cron' ? 'active' : ''}`}
               aria-pressed={draft.mode === 'cron'} onClick={() => edit({ mode: 'cron' })}>Cron expression</button>
           </div>
         </div>
+        {draft.mode === 'by_website' ? <>
+          <div className="website-intervals">
+            <div className="website-interval-head" aria-hidden="true">
+              <span>Website</span><span>Every</span><span>Unit</span><span>Next run</span>
+            </div>
+            {draft.sites.map((site) => {
+              const savedSite = schedule.by_website
+                ? schedule.site_intervals.find((entry) => entry.site === site.site) : undefined
+              const next = savedSite?.interval_value === wholeNumber(site.interval)
+                && savedSite.interval_unit === site.interval_unit ? savedSite.next_run_at : null
+              return <div className="website-interval-row" key={site.site}>
+                <label className="switch-row website-interval-name">
+                  <input type="checkbox" role="switch" aria-label={`Schedule for ${site.site}`}
+                    checked={site.enabled} onChange={(event) => editSite(site.site, { enabled: event.target.checked })} />
+                  <strong>{site.site}</strong>
+                </label>
+                <input aria-label={`${site.site} interval`} type="number" min={1} step={1} required value={site.interval}
+                  onChange={(event) => editSite(site.site, { interval: event.target.value })} />
+                <select aria-label={`${site.site} unit`} value={site.interval_unit}
+                  onChange={(event) => editSite(site.site, { interval_unit: event.target.value as IntervalUnit })}>
+                  {unitOptions}
+                </select>
+                <span className="website-interval-next">
+                  {!draft.enabled || !site.enabled ? 'Paused' : next ? formatTime(next, draft.time_zone) : 'After save'}
+                </span>
+              </div>
+            })}
+          </div>
+          <div className="schedule-inputs website-time-zone">{timeZone}</div>
+          <p className="field-help interval-help">Each website runs on its own interval.</p>
+        </> : <>
         <div className={`schedule-inputs ${draft.mode === 'interval' ? 'interval-inputs' : ''}`}>
           {draft.mode === 'interval' ? <>
             <label>Every
@@ -84,19 +157,14 @@ export function ScheduleSettings({ schedule, saved, notify }: {
             </label>
             <label>Unit
               <select value={draft.interval_unit} onChange={(event) => edit({ interval_unit: event.target.value as IntervalUnit })}>
-                <option value="minutes">Minutes</option>
-                <option value="hours">Hours</option>
-                <option value="days">Days</option>
+                {unitOptions}
               </select>
             </label>
           </> : <label>Cron expression
             <input value={draft.expression} maxLength={120} placeholder="0 9 * * 1-5"
               onChange={(event) => edit({ expression: event.target.value })} />
           </label>}
-          <label>IANA time zone
-            <input value={draft.time_zone} maxLength={100} placeholder="Asia/Kolkata"
-              onChange={(event) => edit({ time_zone: event.target.value })} />
-          </label>
+          {timeZone}
         </div>
         {draft.mode === 'interval' ? <p className="field-help interval-help">
           The first scan runs after the interval you enter.
@@ -107,6 +175,7 @@ export function ScheduleSettings({ schedule, saved, notify }: {
           <button type="button" className="button secondary" onClick={() => edit({ expression: '0 9 * * 1-5' })}>Weekdays at 09:00</button>
           <button type="button" className="button secondary" onClick={() => edit({ expression: '*/15 * * * *' })}>Every 15 minutes</button>
           </div>
+        </>}
         </>}
         <label className="switch-row">
           <span><strong>Run when the app is closed</strong><small>Windows must be awake and you must be signed in.</small></span>
@@ -127,7 +196,7 @@ export function ScheduleSettings({ schedule, saved, notify }: {
       <h2>Saved schedule</h2>
       <dl className="check-details">
         <div><dt>Status</dt><dd>{schedule.enabled ? 'Enabled' : 'Paused'}</dd></div>
-        <div><dt>Frequency</dt><dd>{schedule.interval_value != null
+        <div><dt>Frequency</dt><dd>{schedule.by_website ? 'By website' : schedule.interval_value != null
           ? `Every ${schedule.interval_value.toLocaleString()} ${schedule.interval_value === 1
             ? schedule.interval_unit.slice(0, -1) : schedule.interval_unit}`
           : schedule.expression}</dd></div>

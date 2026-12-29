@@ -27,6 +27,16 @@ export type Sample = {
 }
 
 export type IntervalUnit = 'minutes' | 'hours' | 'days'
+export type WebsiteIntervalDraft = {
+  site: string
+  enabled: boolean
+  interval_value: number
+  interval_unit: IntervalUnit
+}
+export type WebsiteInterval = WebsiteIntervalDraft & {
+  next_run_at: string | null
+  last_run_at: string | null
+}
 export type ScheduleDraft = {
   enabled: boolean
   expression: string
@@ -34,11 +44,14 @@ export type ScheduleDraft = {
   background: boolean
   interval_value: number | null
   interval_unit: IntervalUnit
+  by_website: boolean
+  site_intervals: WebsiteIntervalDraft[]
 }
 
-export type Schedule = ScheduleDraft & {
+export type Schedule = Omit<ScheduleDraft, 'site_intervals'> & {
   next_run_at: string | null
   last_run_at: string | null
+  site_intervals: WebsiteInterval[]
 }
 
 export type MonitorState = {
@@ -49,6 +62,7 @@ export type MonitorState = {
   interval: number
   intervalRemaining: number
   scanStarted: string | null
+  scanSites: string[]
   scanErrors: Record<string, string>
   revision: number
 }

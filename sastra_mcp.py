@@ -63,7 +63,7 @@ def build_server(store):
 
     @server.tool(annotations=read_local)
     def get_scan_schedule() -> dict[str, object]:
-        """Read the saved interval or cron schedule and its next and last run times."""
+        """Read the saved shared or per-website schedule and its next and last run times."""
         return asdict(store.schedule())
 
     @server.tool(annotations=ToolAnnotations(
@@ -71,11 +71,11 @@ def build_server(store):
     ))
     def scan_now() -> dict[str, object]:
         """Check the three public SASTRA pages and save the results. This may send Windows alerts."""
-        token = store.claim_scan()
-        if not token:
+        claim = store.claim_scan()
+        if not claim:
             return {"started": False, "message": "A scan is already running or finishing."}
         events = Queue()
-        run_scan_round(store, token, events)
+        run_scan_round(store, claim, events)
         errors = {}
         while not events.empty():
             site, _, error = events.get_nowait()

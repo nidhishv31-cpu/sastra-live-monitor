@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from queue import Queue
 
-from sastra_schedule import ScanSchedule
+from sastra_schedule import ScanSchedule, SiteInterval
 from sastrascan import (
     INTERVAL, LINK_VIEWS, PAGE_SIZE, SITES, apply_scan_schedule, codex_connection, open_store,
     register_windows_notifications, run_scan_round, write_csv,
@@ -29,6 +29,7 @@ class DesktopMonitor:
         self.interval_deadline = 0
         self.scan_thread = None
         self.scan_started = None
+        self.scan_sites = ()
         self.scan_errors = {}
         self.clock = threading.Thread(target=self.schedule_loop, name="desktop-schedule", daemon=True)
         self.clock.start()
@@ -45,6 +46,7 @@ class DesktopMonitor:
                 "interval": INTERVAL,
                 "intervalRemaining": remaining,
                 "scanStarted": self.scan_started,
+                "scanSites": self.scan_sites,
                 "scanErrors": self.scan_errors,
                 "revision": self.store.sample_revision(),
             }
@@ -53,14 +55,16 @@ class DesktopMonitor:
         with self.lock:
             if self.scan_started or self.stopping.is_set():
                 return False
-            token = self.store.claim_scan(scheduled=scheduled)
-            if not token:
+            claim = self.store.claim_scan(scheduled=scheduled)
+            if not claim:
                 return False
             self.scan_started = datetime.now(timezone.utc).isoformat()
-            self.scan_errors = {}
+            self.scan_sites = claim.sites
+            self.scan_errors = {site: error for site, error in self.scan_errors.items()
+                                if site not in claim.sites}
             if self.monitoring:
                 self.interval_deadline = time.monotonic() + INTERVAL
-            self.scan_thread = threading.Thread(target=self.run_scan, args=(token,), name="desktop-scan")
+            self.scan_thread = threading.Thread(target=self.run_scan, args=(claim,), name="desktop-scan")
             self.scan_thread.start()
             return True
 
@@ -68,10 +72,10 @@ class DesktopMonitor:
         if not self.start_scan():
             raise ValueError("A scan is already running or finishing.")
 
-    def run_scan(self, token):
+    def run_scan(self, claim):
         events = Queue()
         try:
-            run_scan_round(self.store, token, events)
+            run_scan_round(self.store, claim, events)
         except Exception:
             LOG.exception("Desktop scan could not finish")
         finally:
@@ -81,8 +85,9 @@ class DesktopMonitor:
                 if error:
                     errors[site] = error
             with self.lock:
-                self.scan_errors = errors
+                self.scan_errors = {**self.scan_errors, **errors}
                 self.scan_started = None
+                self.scan_sites = ()
 
     def set_monitoring(self, enabled):
         with self.lock:
@@ -139,20 +144,17 @@ class DesktopMonitor:
         return len(rows)
 
     def schedule_settings(self, enabled, expression, time_zone, background,
-                          interval_value=None, interval_unit="minutes"):
+                          interval_value=None, interval_unit="minutes",
+                          by_website=False, site_intervals=()):
         return ScanSchedule(bool(enabled), " ".join(expression.split()), time_zone.strip(), bool(background),
-                            interval_value=interval_value, interval_unit=interval_unit)
+                            interval_value=interval_value, interval_unit=interval_unit, by_website=bool(by_website),
+                            site_intervals=tuple(SiteInterval(**entry) for entry in site_intervals))
 
     def preview_schedule(self, **settings):
         schedule = self.schedule_settings(**settings)
-        next_run = schedule.next_after(datetime.now(timezone.utc))
-        saved = self.store.schedule()
-        if schedule.enabled and saved.enabled and saved.cadence() == schedule.cadence() and saved.next_run_at:
-            return saved.next_run_at
-        return next_run
+        return self.store.plan_schedule(schedule, self.store.schedule(), datetime.now(timezone.utc)).next_run_at
 
     def save_schedule(self, **settings):
-        self.preview_schedule(**settings)
         schedule, warning = apply_scan_schedule(self.store, self.schedule_settings(**settings))
         with self.lock:
             if schedule.enabled:

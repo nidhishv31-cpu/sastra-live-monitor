@@ -476,6 +476,20 @@ input:not([type="checkbox"]), select {
 .switch-row input:checked::before { background: var(--accent-ink); margin-left: 16px; }
 .schedule-mode { margin: 14px 0 9px; }
 .schedule-mode .view-tab.active { color: var(--accent-ink); background: var(--accent); border-color: var(--accent); }
+.website-intervals { border: 1px solid var(--line); border-radius: 7px; }
+.website-interval-head, .website-interval-row {
+  display: grid;
+  grid-template-columns: minmax(126px, 1.2fr) minmax(54px, .5fr) minmax(79px, .72fr) minmax(92px, 1fr);
+  align-items: center;
+  gap: 7px;
+  padding: 7px 8px;
+}
+.website-interval-head { background: var(--inset); border-radius: 6px 6px 0 0; color: var(--secondary); font-size: 12px; }
+.website-interval-row { border-top: 1px solid var(--line); }
+.website-interval-row input[type="number"], .website-interval-row select { width: 100%; min-width: 0; }
+.website-interval-name { justify-content: start; gap: 7px; }
+.website-interval-next { color: var(--muted); font-size: 12px; }
+.schedule-inputs.website-time-zone { margin-top: 9px; grid-template-columns: minmax(0, 230px); }
 .schedule-inputs { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .schedule-inputs.interval-inputs { grid-template-columns: minmax(70px, .65fr) minmax(90px, .8fr) minmax(140px, 1.15fr); }
 .schedule-inputs label { display: grid; gap: 4px; color: var(--secondary); font-weight: 600; min-width: 0; }
@@ -568,5 +582,9 @@ input:not([type="checkbox"]), select {
   .time-axis span:nth-child(2), .time-axis span:nth-child(4) { display: none; }
   .change-columns { grid-template-columns: 1fr; }
   .change-column + .change-column { border-left: 0; border-top: 1px solid var(--line); }
+  .website-interval-head, .website-interval-row {
+    grid-template-columns: minmax(88px, 1.1fr) minmax(41px, .4fr) minmax(58px, .6fr) minmax(62px, .8fr);
+    gap: 4px;
+  }
   .links-table { min-width: 400px; }
 }

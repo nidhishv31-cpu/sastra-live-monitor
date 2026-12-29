@@ -26,7 +26,7 @@ import customtkinter as ctk
 import requests
 from bs4 import BeautifulSoup
 
-from sastra_schedule import INTERVAL_UNITS, ScanSchedule, configure_background_task
+from sastra_schedule import INTERVAL_UNITS, ScanSchedule, SiteInterval, configure_background_task
 
 
 APP_NAME = "SASTRA Live Monitor"
@@ -101,6 +101,12 @@ class ScanResult:
     http_code: int | None = None
     response_ms: int | None = None
     links: frozenset[tuple[str, str]] | None = None
+
+
+@dataclass(frozen=True)
+class ScanClaim:
+    token: str
+    sites: tuple[str, ...]
 
 
 def scan_site(site, url):
@@ -206,7 +212,16 @@ class MonitorStore:
                     next_run_at TEXT,
                     last_run_at TEXT,
                     interval_value INTEGER,
-                    interval_unit TEXT NOT NULL DEFAULT 'minutes'
+                    interval_unit TEXT NOT NULL DEFAULT 'minutes',
+                    by_website INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS site_scan_schedule (
+                    site TEXT PRIMARY KEY REFERENCES site_state(site),
+                    enabled INTEGER NOT NULL,
+                    interval_value INTEGER NOT NULL,
+                    interval_unit TEXT NOT NULL,
+                    next_run_at TEXT,
+                    last_run_at TEXT
                 );
                 CREATE TABLE IF NOT EXISTS scan_lease (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -238,6 +253,8 @@ class MonitorStore:
                 db.execute("ALTER TABLE scan_schedule ADD COLUMN interval_value INTEGER")
             if "interval_unit" not in schedule_columns:
                 db.execute("ALTER TABLE scan_schedule ADD COLUMN interval_unit TEXT NOT NULL DEFAULT 'minutes'")
+            if "by_website" not in schedule_columns:
+                db.execute("ALTER TABLE scan_schedule ADD COLUMN by_website INTEGER NOT NULL DEFAULT 0")
             db.executemany("INSERT OR IGNORE INTO site_state(site) VALUES (?)",
                            ((site,) for site in SITES))
             db.execute("""
@@ -279,46 +296,106 @@ class MonitorStore:
                 return self.schedule(connection)
         row = db.execute(
             """SELECT enabled, expression, time_zone, background, next_run_at, last_run_at,
-                      interval_value, interval_unit FROM scan_schedule WHERE id = 1"""
+                      interval_value, interval_unit, by_website FROM scan_schedule WHERE id = 1"""
         ).fetchone()
         if row is None:
             return ScanSchedule()
         values = dict(row)
-        values["enabled"] = bool(values["enabled"])
-        values["background"] = bool(values["background"])
-        return ScanSchedule(**values)
+        for name in ("enabled", "background", "by_website"):
+            values[name] = bool(values[name])
+        saved_sites = {entry["site"]: entry for entry in db.execute("SELECT * FROM site_scan_schedule")}
+        site_intervals = tuple(
+            SiteInterval(**(dict(saved_sites[site]) | {"enabled": bool(saved_sites[site]["enabled"])}))
+            for site in SITES if site in saved_sites
+        )
+        if values["by_website"]:
+            values["next_run_at"] = min(
+                (entry.next_run_at for entry in site_intervals if entry.enabled and entry.next_run_at),
+                default=None,
+            ) if values["enabled"] else None
+        return ScanSchedule(**values, site_intervals=site_intervals)
+
+    def plan_schedule(self, schedule, previous, now):
+        if not schedule.by_website:
+            next_run = replace(schedule, next_run_at=None).next_after(now)
+            same_timing = (schedule.enabled and previous.enabled and not previous.by_website
+                           and previous.cadence() == schedule.cadence())
+            return replace(schedule, next_run_at=previous.next_run_at if same_timing
+                           and previous.next_run_at else next_run)
+
+        schedule.zone()
+        per_site = {entry.site: entry for entry in schedule.site_intervals}
+        if set(per_site) != set(SITES) or len(per_site) != len(schedule.site_intervals):
+            raise ValueError("Set one interval for each of the three websites.")
+        if schedule.enabled and not any(entry.enabled for entry in per_site.values()):
+            raise ValueError("Enable at least one website to run scheduled scans.")
+        saved_sites = {entry.site: entry for entry in previous.site_intervals}
+        planned = []
+        for site in SITES:
+            entry = per_site[site]
+            saved = saved_sites.get(site)
+            try:
+                next_run = replace(entry, next_run_at=None).next_after(now)
+            except ValueError as exc:
+                raise ValueError(f"{site}: {exc}") from exc
+            same_timing = (schedule.enabled and previous.enabled and previous.by_website
+                           and saved and saved.enabled and saved.cadence() == entry.cadence())
+            if same_timing and saved.next_run_at:
+                next_run = saved.next_run_at
+            planned.append(replace(entry, next_run_at=next_run if entry.enabled else None,
+                                   last_run_at=saved.last_run_at if saved else None))
+        next_run = min((entry.next_run_at for entry in planned if entry.next_run_at), default=None)
+        return replace(schedule, site_intervals=tuple(planned), next_run_at=next_run)
 
     def save_schedule(self, schedule, now=None):
         now = now or datetime.now(timezone.utc)
-        next_run = replace(schedule, next_run_at=None).next_after(now)
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            previous = self.schedule(db)
-            same_timing = previous.enabled and previous.cadence() == schedule.cadence()
-            if same_timing and previous.next_run_at:
-                next_run = previous.next_run_at
+            schedule = self.plan_schedule(schedule, self.schedule(db), now)
             db.execute(
                 """INSERT INTO scan_schedule (id, enabled, expression, time_zone, background,
-                                              next_run_at, last_run_at, interval_value, interval_unit)
-                   VALUES (1, ?, ?, ?, ?, ?, NULL, ?, ?)
+                                              next_run_at, last_run_at, interval_value, interval_unit, by_website)
+                   VALUES (1, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
                    ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled,
                    expression = excluded.expression, time_zone = excluded.time_zone,
                    background = excluded.background, next_run_at = excluded.next_run_at,
-                   interval_value = excluded.interval_value, interval_unit = excluded.interval_unit""",
+                   interval_value = excluded.interval_value, interval_unit = excluded.interval_unit,
+                   by_website = excluded.by_website""",
                 (schedule.enabled, schedule.expression, schedule.time_zone, schedule.background,
-                 next_run if schedule.enabled else None, schedule.interval_value, schedule.interval_unit),
+                 schedule.next_run_at if schedule.enabled and not schedule.by_website else None,
+                 schedule.interval_value, schedule.interval_unit, schedule.by_website),
             )
+            if schedule.by_website:
+                db.executemany(
+                    """INSERT INTO site_scan_schedule (site, enabled, interval_value, interval_unit, next_run_at)
+                       VALUES (?, ?, ?, ?, ?)
+                       ON CONFLICT(site) DO UPDATE SET enabled = excluded.enabled,
+                       interval_value = excluded.interval_value, interval_unit = excluded.interval_unit,
+                       next_run_at = excluded.next_run_at""",
+                    ((entry.site, entry.enabled, entry.interval_value, entry.interval_unit,
+                      entry.next_run_at if schedule.enabled else None)
+                     for entry in schedule.site_intervals),
+                )
+            else:
+                db.execute("UPDATE site_scan_schedule SET next_run_at = NULL WHERE next_run_at IS NOT NULL")
             return self.schedule(db)
 
     def claim_scan(self, *, scheduled=False, background=False, now=None):
-        """Coordinate the dashboard, Windows task and MCP; advance a due schedule once."""
+        """Claim one round and advance the schedule only for websites due in it."""
         now = now or datetime.now(timezone.utc)
+        sites = tuple(SITES)
+        due_sites = None
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             if scheduled:
                 schedule = self.schedule(db)
                 if not schedule.due(now) or (background and not schedule.background):
                     return None
+                if schedule.by_website:
+                    due_sites = tuple(entry for entry in schedule.site_intervals if entry.due(now))
+                    if not due_sites:
+                        return None
+                    sites = tuple(entry.site for entry in due_sites)
             lease = db.execute("SELECT expires_at FROM scan_lease WHERE id = 1").fetchone()
             if lease and datetime.fromisoformat(lease["expires_at"]) > now:
                 return None
@@ -330,14 +407,20 @@ class MonitorStore:
                    expires_at = excluded.expires_at""",
                 (token, expires_at),
             )
-            if scheduled:
+            if due_sites is not None:
+                db.executemany(
+                    "UPDATE site_scan_schedule SET next_run_at = ?, last_run_at = ? WHERE site = ?",
+                    ((entry.next_after(now), now.isoformat(), entry.site) for entry in due_sites),
+                )
+                db.execute("UPDATE scan_schedule SET last_run_at = ? WHERE id = 1", (now.isoformat(),))
+            elif scheduled:
                 db.execute("UPDATE scan_schedule SET next_run_at = ?, last_run_at = ? WHERE id = 1",
                            (schedule.next_after(now), now.isoformat()))
-            return token
+            return ScanClaim(token, sites)
 
-    def release_scan(self, token):
+    def release_scan(self, claim):
         with closing(self.connect()) as db, db:
-            db.execute("DELETE FROM scan_lease WHERE id = 1 AND token = ?", (token,))
+            db.execute("DELETE FROM scan_lease WHERE id = 1 AND token = ?", (claim.token,))
 
     def import_legacy(self, directories):
         """Seed missing SQLite baselines from the original script's JSON files."""
@@ -523,21 +606,22 @@ def run_site_check(store, events, site, url):
         events.put((site, scan, None))
 
 
-def run_scan_round(store, token, events):
+def run_scan_round(store, claim, events):
     try:
-        with ThreadPoolExecutor(max_workers=len(SITES), thread_name_prefix="sastra-check") as pool:
-            checks = [pool.submit(run_site_check, store, events, site, url) for site, url in SITES.items()]
+        with ThreadPoolExecutor(max_workers=len(claim.sites), thread_name_prefix="sastra-check") as pool:
+            checks = [pool.submit(run_site_check, store, events, site, SITES[site]) for site in claim.sites]
             for check in checks:
                 check.result()
     finally:
         try:
-            store.release_scan(token)
+            store.release_scan(claim)
         finally:
             events.put((None, None, None))
 
 
 def apply_scan_schedule(store, schedule):
     previous = store.schedule()
+    store.plan_schedule(schedule, previous, datetime.now(timezone.utc))
     background = schedule.enabled and schedule.background
     script = Path(__file__).resolve()
     if background:
@@ -706,6 +790,7 @@ class MonitorApp(ctk.CTk):
         self.errors = {}
         self.scan_message = ""
         self.scan_active = False
+        self.scan_size = 0
         self.scan_schedule = store.schedule()
         self.next_shared_check = 0
         self.shared_states = {}
@@ -1058,14 +1143,14 @@ class MonitorApp(ctk.CTk):
         if self.scan_active or self.closing:
             return
         try:
-            token = self.store.claim_scan(scheduled=scheduled)
+            claim = self.store.claim_scan(scheduled=scheduled)
         except (sqlite3.Error, ValueError):
             LOG.exception("Could not start a scan")
             self.scan_message = "Could not start the scan. See monitor.log."
             if self.monitoring:
                 self.next_scan = time.monotonic() + 5
             return
-        if not token:
+        if not claim:
             if not scheduled:
                 self.scan_message = "A scan is already running or finishing in another process."
                 if self.monitoring:
@@ -1073,13 +1158,14 @@ class MonitorApp(ctk.CTk):
             return
         self.scan_active = True
         self.scan_message = ""
-        self.pending = set(SITES)
-        self.errors.clear()
+        self.pending = set(claim.sites)
+        self.scan_size = len(claim.sites)
         if self.monitoring:
             self.next_scan = time.monotonic() + INTERVAL
-        for site in SITES:
+        for site in claim.sites:
+            self.errors.pop(site, None)
             self.site_rows[site].update("Checking…")
-        threading.Thread(target=run_scan_round, args=(self.store, token, self.events),
+        threading.Thread(target=run_scan_round, args=(self.store, claim, self.events),
                          name="dashboard-scan", daemon=True).start()
         self.refresh_controls()
 
@@ -1124,7 +1210,7 @@ class MonitorApp(ctk.CTk):
         if self.closing:
             caption, timer = "Closing", "Finishing"
         elif self.scan_active:
-            caption, timer = "Current check", f"{len(SITES) - len(self.pending)} of {len(SITES)}"
+            caption, timer = "Current check", f"{self.scan_size - len(self.pending)} of {self.scan_size}"
         elif self.scan_schedule.enabled and self.scan_schedule.next_run_at:
             next_local = datetime.fromisoformat(self.scan_schedule.next_run_at).astimezone()
             caption, timer = f"Next {next_local:%d %b} (local)", next_local.strftime("%H:%M")
@@ -1250,12 +1336,15 @@ class DashboardDialog(ctk.CTkToplevel):
         label(self.body, title, 21, bold=True).pack(anchor="w")
         self.bind("<Escape>", lambda _event: self.close())
 
-    def show(self):
+    def fit_to_body(self):
         self.update_idletasks()
         scale = ctk.ScalingTracker.get_window_scaling(self)
         width = max(self.minimum_width, math.ceil(self.body.winfo_reqwidth() / scale) + 44)
         height = math.ceil(self.body.winfo_reqheight() / scale) + 36
         self.geometry(f"{width}x{height}")
+
+    def show(self):
+        self.fit_to_body()
         self.deiconify()
         self.grab_set()
         self.focus()
@@ -1273,7 +1362,8 @@ class ScheduleDialog(DashboardDialog):
         self.background = tk.BooleanVar(self, current.background)
         self.expression = tk.StringVar(self, current.expression)
         self.time_zone = tk.StringVar(self, current.time_zone)
-        self.timing = tk.StringVar(self, "Every" if current.interval_value is not None else "Cron expression")
+        mode = "By website" if current.by_website else "Every" if current.interval_value is not None else "Cron expression"
+        self.timing = tk.StringVar(self, mode)
         self.interval = tk.StringVar(self, str(current.interval_value or 15))
         self.interval_unit = tk.StringVar(self, current.interval_unit)
         self.outcome = Queue()
@@ -1282,7 +1372,7 @@ class ScheduleDialog(DashboardDialog):
 
         self.checkbox("Enable scheduled scans", self.enabled)
         ctk.CTkSegmentedButton(
-            self.body, values=["Every", "Cron expression"], variable=self.timing, fg_color=INSET,
+            self.body, values=["By website", "Every", "Cron expression"], variable=self.timing, fg_color=INSET,
             selected_color=PALE_TEAL, selected_hover_color=TEAL_HOVER, unselected_color=INSET,
             unselected_hover_color=CANVAS, text_color=TEXT,
         ).pack(anchor="w", pady=(9, 0))
@@ -1302,9 +1392,11 @@ class ScheduleDialog(DashboardDialog):
             self.interval_fields, variable=self.interval_unit, values=list(INTERVAL_UNITS),
             fg_color=INSET, button_color=LINE, text_color=TEXT, height=34,
         ).pack(side="left", fill="x", expand=True)
-        label(fields, "IANA time zone", bold=True).grid(row=0, column=1, sticky="w")
-        ctk.CTkEntry(fields, textvariable=self.time_zone, fg_color=SURFACE, text_color=TEXT,
-                     border_color=LINE, height=34).grid(row=1, column=1, sticky="ew")
+        self.zone_label = label(fields, "IANA time zone", bold=True)
+        self.zone_label.grid(row=0, column=1, sticky="w")
+        self.zone_entry = ctk.CTkEntry(fields, textvariable=self.time_zone, fg_color=SURFACE, text_color=TEXT,
+                                      border_color=LINE, height=34)
+        self.zone_entry.grid(row=1, column=1, sticky="ew")
         self.timing_help = label(fields, color=MUTED)
         self.timing_help.grid(row=2, column=0, columnspan=2, sticky="w")
         self.presets = ctk.CTkFrame(fields, fg_color="transparent")
@@ -1314,6 +1406,10 @@ class ScheduleDialog(DashboardDialog):
             control = DashboardButton(self.presets, title, lambda value=expression: self.expression.set(value),
                                       background=INSET)
             control.pack(side="left", padx=(0, 6))
+        self.site_fields = ctk.CTkFrame(fields, fg_color="transparent")
+        self.site_fields.grid(row=4, column=0, columnspan=2, sticky="ew")
+        self.site_settings = {}
+        self.build_site_fields(current)
         self.checkbox("Run when the app is closed", self.background)
         label(self.body, "Windows must be awake and you must be signed in.", color=MUTED).pack(anchor="w")
         if current.last_run_at:
@@ -1334,19 +1430,58 @@ class ScheduleDialog(DashboardDialog):
         self.show()
 
     def refresh_timing(self, *_args):
-        if self.timing.get() == "Every":
+        by_website = self.timing.get() == "By website"
+        self.zone_label.grid_configure(column=0 if by_website else 1)
+        self.zone_entry.grid_configure(column=0 if by_website else 1)
+        if by_website:
+            self.timing_label.grid_remove()
+            self.cron_entry.grid_remove()
+            self.interval_fields.grid_remove()
+            self.presets.grid_remove()
+            self.site_fields.grid()
+            self.timing_help.configure(text="Set an interval for each website you want to scan.")
+        elif self.timing.get() == "Every":
+            self.timing_label.grid()
+            self.site_fields.grid_remove()
             self.cron_entry.grid_remove()
             self.presets.grid_remove()
             self.interval_fields.grid()
             self.timing_label.configure(text="Every")
             self.timing_help.configure(text="Enter a whole number and choose a unit.")
         else:
+            self.timing_label.grid()
+            self.site_fields.grid_remove()
             self.interval_fields.grid_remove()
             self.cron_entry.grid()
             self.presets.grid()
             self.timing_label.configure(text="Cron expression")
             self.timing_help.configure(text="Minute, hour, day of month, month, day of week")
         self.refresh_preview()
+        if self.winfo_viewable():
+            self.fit_to_body()
+
+    def build_site_fields(self, schedule):
+        saved = {entry.site: entry for entry in schedule.site_intervals}
+        for row, site in enumerate(SITES):
+            entry = saved.get(site, SiteInterval(site, True, INTERVAL // 60))
+            enabled = tk.BooleanVar(self, entry.enabled)
+            interval = tk.StringVar(self, str(entry.interval_value))
+            unit = tk.StringVar(self, entry.interval_unit)
+            self.site_settings[site] = (enabled, interval, unit)
+            ctk.CTkCheckBox(
+                self.site_fields, text=site, variable=enabled, fg_color=TEAL, text_color=TEXT,
+                border_color=LINE, hover_color=TEAL_HOVER, checkmark_color=SURFACE,
+            ).grid(row=row, column=0, sticky="w", pady=3, padx=(0, 9))
+            ctk.CTkEntry(
+                self.site_fields, textvariable=interval, fg_color=SURFACE, text_color=TEXT,
+                border_color=LINE, width=54, height=32,
+            ).grid(row=row, column=1, pady=3, padx=(0, 7))
+            ctk.CTkOptionMenu(
+                self.site_fields, variable=unit, values=list(INTERVAL_UNITS),
+                fg_color=INSET, button_color=LINE, text_color=TEXT, height=32,
+            ).grid(row=row, column=2, sticky="ew", pady=3)
+            for variable in (enabled, interval, unit):
+                variable.trace_add("write", self.refresh_preview)
 
     def checkbox(self, text, variable):
         surface, text_color, focus = map(native_color, (SURFACE, TEXT, FOCUS))
@@ -1359,28 +1494,35 @@ class ScheduleDialog(DashboardDialog):
         check.pack(anchor="w", pady=(6, 0))
 
     def settings(self):
-        interval = None
-        if self.timing.get() == "Every":
+        def whole_number(variable):
             try:
-                interval = int(self.interval.get())
+                return int(variable.get())
             except ValueError:
-                interval = 0
+                return 0
+
+        by_website = self.timing.get() == "By website"
+        site_intervals = tuple(SiteInterval(site, enabled.get(), whole_number(interval), unit.get())
+                               for site, (enabled, interval, unit) in self.site_settings.items())
+        interval = whole_number(self.interval) if self.timing.get() == "Every" else None
         return ScanSchedule(self.enabled.get(), " ".join(self.expression.get().split()),
                             self.time_zone.get().strip(), self.background.get(), interval_value=interval,
-                            interval_unit=self.interval_unit.get())
+                            interval_unit=self.interval_unit.get(), by_website=by_website,
+                            site_intervals=site_intervals if by_website else ())
 
     def refresh_preview(self, *_args):
         if self.saving:
             return
         schedule = self.settings()
         try:
-            upcoming = schedule.format_time(schedule.next_after(datetime.now(timezone.utc)))
+            plan = self.app.store.plan_schedule(schedule, self.app.scan_schedule, datetime.now(timezone.utc))
         except ValueError as exc:
             self.preview.configure(text=str(exc), text_color=RED)
             self.save_button.configure(state="disabled")
         else:
             prefix = "Next run" if schedule.enabled else "Next run if enabled"
-            self.preview.configure(text=f"{prefix}  {upcoming} ({schedule.time_zone})", text_color=TEAL)
+            upcoming = schedule.format_time(plan.next_run_at) if plan.next_run_at else None
+            message = f"{prefix}  {upcoming} ({schedule.time_zone})" if upcoming else "No websites enabled."
+            self.preview.configure(text=message, text_color=TEAL)
             self.save_button.configure(state="normal")
 
     def save(self):
@@ -1461,10 +1603,10 @@ def open_store(data_dir=None):
 def run_scheduled_check(store):
     if not store.schedule().due(datetime.now(timezone.utc)):
         return False
-    token = store.claim_scan(scheduled=True, background=True)
-    if not token:
+    claim = store.claim_scan(scheduled=True, background=True)
+    if not claim:
         return False
-    run_scan_round(store, token, Queue())
+    run_scan_round(store, claim, Queue())
     return True
 
 

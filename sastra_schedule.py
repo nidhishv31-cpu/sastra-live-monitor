@@ -20,6 +20,43 @@ INTERVAL_UNITS = ("minutes", "hours", "days")
 TASK_NAME = f"SASTRA Live Monitor ({getpass.getuser()})"
 
 
+def next_interval_run(value, unit, now, next_run_at=None):
+    if type(value) is not int or value < 1:
+        raise ValueError("Enter a whole number greater than zero.")
+    if unit not in INTERVAL_UNITS:
+        raise ValueError("Choose minutes, hours, or days.")
+    now = now.astimezone(timezone.utc)
+    try:
+        interval = timedelta(**{unit: value})
+        if not next_run_at:
+            return (now + interval).isoformat()
+        scheduled = datetime.fromisoformat(next_run_at).astimezone(timezone.utc)
+        # Preserve the original cadence after wake-up or a delayed check.
+        steps = max(0, (now - scheduled) // interval + 1)
+        return (scheduled + interval * steps).isoformat()
+    except OverflowError as exc:
+        raise ValueError("Enter a shorter interval.") from exc
+
+
+@dataclass(frozen=True)
+class SiteInterval:
+    site: str
+    enabled: bool
+    interval_value: int
+    interval_unit: str = "minutes"
+    next_run_at: str | None = None
+    last_run_at: str | None = None
+
+    def cadence(self):
+        return self.interval_value, self.interval_unit
+
+    def next_after(self, now):
+        return next_interval_run(self.interval_value, self.interval_unit, now, self.next_run_at)
+
+    def due(self, now):
+        return self.enabled and self.next_run_at is not None and datetime.fromisoformat(self.next_run_at) <= now
+
+
 @dataclass(frozen=True)
 class ScanSchedule:
     enabled: bool = False
@@ -30,20 +67,27 @@ class ScanSchedule:
     last_run_at: str | None = None
     interval_value: int | None = None
     interval_unit: str = "minutes"
+    by_website: bool = False
+    site_intervals: tuple[SiteInterval, ...] = ()
 
     def cadence(self):
+        if self.by_website:
+            return "by_website", tuple((entry.site, entry.enabled, entry.cadence()) for entry in self.site_intervals)
         if self.interval_value is not None:
             return "interval", self.interval_value, self.interval_unit
         return "cron", self.expression, self.time_zone
 
-    def next_after(self, now):
-        """Return the first occurrence strictly after now as a UTC timestamp."""
+    def zone(self):
         try:
-            zone = ZoneInfo(self.time_zone)
+            return ZoneInfo(self.time_zone)
         except (ZoneInfoNotFoundError, ValueError) as exc:
             raise ValueError("Enter an IANA time zone, such as Asia/Kolkata or UTC.") from exc
+
+    def next_after(self, now):
+        """Return the first shared occurrence strictly after now as a UTC timestamp."""
+        zone = self.zone()
         if self.interval_value is not None:
-            return self.next_interval_after(now)
+            return next_interval_run(self.interval_value, self.interval_unit, now, self.next_run_at)
         fields = self.expression.split()
         if len(self.expression) > 120 or len(fields) != 5:
             raise ValueError("Enter five cron fields for minute, hour, day, month, and weekday.")
@@ -53,28 +97,11 @@ class ScanSchedule:
             raise ValueError("This cron expression has no valid next run. Check its fields.") from exc
         return next_run.astimezone(timezone.utc).isoformat()
 
-    def next_interval_after(self, now):
-        if type(self.interval_value) is not int or self.interval_value < 1:
-            raise ValueError("Enter a whole number greater than zero.")
-        if self.interval_unit not in INTERVAL_UNITS:
-            raise ValueError("Choose minutes, hours, or days.")
-        now = now.astimezone(timezone.utc)
-        try:
-            interval = timedelta(**{self.interval_unit: self.interval_value})
-            if not self.next_run_at:
-                return (now + interval).isoformat()
-            scheduled = datetime.fromisoformat(self.next_run_at).astimezone(timezone.utc)
-            # Preserve the original cadence after wake-up or a delayed check.
-            steps = max(0, (now - scheduled) // interval + 1)
-            return (scheduled + interval * steps).isoformat()
-        except OverflowError as exc:
-            raise ValueError("Enter a shorter interval.") from exc
-
     def due(self, now):
         return self.enabled and self.next_run_at is not None and datetime.fromisoformat(self.next_run_at) <= now
 
     def format_time(self, timestamp):
-        moment = datetime.fromisoformat(timestamp).astimezone(ZoneInfo(self.time_zone))
+        moment = datetime.fromisoformat(timestamp).astimezone(self.zone())
         return moment.strftime("%a, %d %b %Y at %H:%M")
 
 
