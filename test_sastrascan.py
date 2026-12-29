@@ -1,0 +1,311 @@
+import csv
+import json
+import sqlite3
+import threading
+import time
+import unittest
+from contextlib import closing
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import MagicMock, patch
+
+from requests.exceptions import ConnectionError, SSLError, Timeout
+
+from sastrascan import (
+    INTERVAL, MAX_PAGE_BYTES, SCAN_CONTROL, SITES, SURFACE, TEXT,
+    MonitorApp, MonitorStore, ScanResult, scan_site, write_csv,
+)
+
+
+STAMP = "2026-01-02T03:04:05+00:00"
+URL = SITES["Homepage"]
+NOTICE = ("Straße % update", URL + "news")
+RESULTS = ("Results", URL + "results")
+
+
+def online(site, *links):
+    return ScanResult(site, STAMP, "Online", "", 200, 125, frozenset(links))
+
+
+class ScannerTests(unittest.TestCase):
+    def setUp(self):
+        session_patch = patch("sastrascan.requests.Session")
+        self.Session = session_patch.start()
+        self.addCleanup(session_patch.stop)
+        self.session = self.Session.return_value.__enter__.return_value
+
+    def response(self, body=b"", code=200, url=URL, headers=None, redirect=False):
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.status_code = code
+        response.is_redirect = redirect
+        response.url = url
+        response.headers = headers or {"Content-Type": "text/html"}
+        response.encoding = "utf-8"
+        response.iter_content.return_value = [body]
+        return response
+
+    def test_anonymous_verified_check_and_link_extraction(self):
+        self.session.get.return_value = self.response(b"""
+            <a href="/news#section">News</a><a href="/news">News</a>
+            <a href="https://example.net/file"></a><a href="#top">Top</a>
+            <a href="/captcha">Image</a><a href="/verification">CAPTCHA</a>
+            <a href="javascript:alert(1)">Click</a><a href="mailto:a@example.net">Mail</a>
+        """)
+        scan = scan_site("Homepage", URL)
+        self.assertEqual(scan.status, "Online")
+        self.assertEqual(scan.links, {("News", URL + "news"), ("", "https://example.net/file")})
+        self.assertGreaterEqual(scan.response_ms, 0)
+        self.assertFalse(self.session.trust_env)
+        self.session.get.assert_called_once()
+        self.assertIs(self.session.get.call_args.kwargs["verify"], True)
+
+    def test_redirect_resolution_and_scope(self):
+        target = "https://sas.sastra.edu/news/"
+        redirect = self.response(code=302, headers={"Location": target}, redirect=True)
+        self.session.get.side_effect = [redirect, self.response(b'<a href="today">Today</a>', url=target)]
+        self.assertEqual(scan_site("Homepage", URL).links, {("Today", target + "today")})
+        self.session.get.reset_mock()
+        for url in ("http://sas.sastra.edu/news", "https://sastra.edu.example.net/", "https://user@sastra.edu/"):
+            with self.subTest(url=url):
+                self.session.get.side_effect = [self.response(
+                    code=302, headers={"Location": url}, redirect=True,
+                )]
+                self.assertEqual(scan_site("Homepage", URL).status, "Redirect blocked")
+        self.assertEqual(self.session.get.call_count, 3)
+
+    def test_failure_states_have_no_baseline_data(self):
+        for error, status in ((SSLError(), "SSL error"), (Timeout(), "Timed out"),
+                              (ConnectionError(), "Connection error")):
+            with self.subTest(status=status):
+                self.session.get.side_effect = error
+                result = scan_site("Homepage", URL)
+                self.assertEqual(result.status, status)
+                self.assertIsNone(result.links)
+        self.session.get.side_effect = None
+        for response, status in (
+            (self.response(code=403), "HTTP error"),
+            (self.response(headers={"Content-Type": "application/json"}), "Unexpected content"),
+            (self.response(b"x" * (MAX_PAGE_BYTES + 1)), "Page too large"),
+        ):
+            with self.subTest(status=status):
+                self.session.get.return_value = response
+                result = scan_site("Homepage", URL)
+                self.assertEqual(result.status, status)
+                self.assertIsNone(result.links)
+
+
+class StoreTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory(dir=".")
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name)
+        self.store = MonitorStore(self.path / "monitor.sqlite3")
+
+    def test_persistent_baseline_removals_and_outage_deduplication(self):
+        self.assertIsNone(self.store.record(online("Homepage", NOTICE)))
+        failure = ScanResult("Homepage", STAMP, "SSL error", "Invalid certificate")
+        self.assertEqual(self.store.record(failure), ("check failed", "Invalid certificate"))
+        reopened = MonitorStore(self.store.path)
+        self.assertEqual(reopened.states()["Homepage"]["link_count"], 1)
+        self.assertIsNone(reopened.record(replace(failure, status="Connection error")))
+        self.assertEqual(reopened.history("Removed", None, "", None, page=None), [])
+        recovered = reopened.record(online("Homepage", RESULTS))
+        self.assertEqual(recovered, ("links changed", "Website is accessible again. Added 1. Removed 1."))
+        self.assertEqual(reopened.record(failure), ("check failed", "Invalid certificate"))
+        self.assertEqual(reopened.record(online("Homepage", RESULTS))[0], "recovered")
+        self.assertIsNone(reopened.record(online("Homepage", RESULTS)))
+        for kind, link in (("Added", RESULTS), ("Removed", NOTICE)):
+            rows, count = reopened.history(kind, "Homepage", "", None)
+            self.assertEqual(count, 1)
+            self.assertEqual((rows[0]["label"], rows[0]["url"]), link)
+
+    def test_legacy_import_keeps_empty_and_named_baselines(self):
+        (self.path / "PWI_links.json").write_text("[]", encoding="utf-8")
+        (self.path / "Homepage_links.json").write_text(
+            json.dumps([f"{NOTICE[0]} | {NOTICE[1]}", RESULTS[1]]), encoding="utf-8",
+        )
+        self.store.import_legacy((self.path,))
+        self.assertEqual(self.store.states()["PWI"]["link_count"], 0)
+        self.assertIsNone(self.store.record(online("Homepage", NOTICE, ("", RESULTS[1]))))
+        self.assertEqual(self.store.record(online("PWI", RESULTS)), ("links changed", "Added 1. Removed 0."))
+        self.store.import_legacy((self.path,))
+        self.assertIsNone(self.store.record(online("PWI", RESULTS)))
+
+    def test_filters_pagination_and_csv(self):
+        for site in ("Homepage", "PWI"):
+            self.store.record(online(site))
+        links = tuple((f"Link {n}", f"{URL}page/{n}") for n in range(102))
+        formula = ("=1+1", URL + "formula")
+        self.store.record(online("Homepage", NOTICE, formula, *links))
+        self.store.record(online("PWI", NOTICE))
+        self.assertEqual(self.store.history("Added", "Homepage", "STRASSE %", None)[1], 1)
+        self.assertEqual(self.store.history("Added", None, "/formula", None)[1], 1)
+        self.assertEqual(self.store.history("Added", "PWI", "", None)[1], 1)
+        self.assertEqual(self.store.history("Added", None, "", "2026-02-01")[1], 0)
+        page, count = self.store.history("Added", "Homepage", "", None, page=1)
+        self.assertEqual((len(page), count), (4, 104))
+        rows = self.store.history("Added", "Homepage", "", None, page=None)
+        path = self.path / "history.csv"
+        write_csv(path, rows)
+        with path.open(encoding="utf-8-sig", newline="") as file:
+            exported = list(csv.reader(file))
+        self.assertEqual(len(exported), 105)
+        self.assertIn([STAMP, "Homepage", "Added", "'=1+1", formula[1]], exported)
+
+    def test_snapshot_separates_found_unchanged_and_removed_across_an_outage(self):
+        stable = ("Still there", URL + "stable")
+        self.store.record(online("Homepage", NOTICE, stable))
+        self.assertEqual(self.store.history("Found", "Homepage", "", None)[1], 2)
+        self.assertEqual(self.store.history("Unchanged", "Homepage", "", None)[1], 0)
+        second = "2026-01-03T03:04:05+00:00"
+        self.store.record(replace(online("Homepage", RESULTS, stable), checked_at=second))
+        self.store.record(ScanResult("Homepage", "2026-01-04T03:04:05+00:00",
+                                     "SSL error", "Invalid certificate"))
+        reopened = MonitorStore(self.store.path)
+        for kind, expected in (("Found", {RESULTS[1], stable[1]}), ("Unchanged", {stable[1]}),
+                               ("Added", {RESULTS[1]}), ("Removed", {NOTICE[1]})):
+            rows, count = reopened.history(kind, "Homepage", "", second)
+            self.assertEqual(count, len(expected))
+            self.assertEqual({row["url"] for row in rows}, expected)
+            self.assertEqual({row["checked_at"] for row in rows}, {second})
+        path = self.path / "unchanged.csv"
+        write_csv(path, reopened.history("Unchanged", "Homepage", "", second, page=None))
+        self.assertIn(f"Homepage,Unchanged,{stable[0]},{stable[1]}", path.read_text(encoding="utf-8-sig"))
+
+    def test_existing_database_keeps_baselines_and_history_after_upgrade(self):
+        path = self.path / "previous.sqlite3"
+        with closing(sqlite3.connect(path)) as db, db:
+            db.executescript("""
+                CREATE TABLE site_state (
+                    site TEXT PRIMARY KEY, has_baseline INTEGER NOT NULL DEFAULT 0,
+                    checked_at TEXT, status TEXT, detail TEXT,
+                    http_code INTEGER, response_ms INTEGER, link_count INTEGER
+                );
+                CREATE TABLE baseline_links (
+                    site TEXT NOT NULL REFERENCES site_state(site), label TEXT NOT NULL,
+                    url TEXT NOT NULL, PRIMARY KEY (site, label, url)
+                );
+                CREATE TABLE link_changes (
+                    id INTEGER PRIMARY KEY, site TEXT NOT NULL REFERENCES site_state(site),
+                    kind TEXT NOT NULL, checked_at TEXT NOT NULL, label TEXT NOT NULL, url TEXT NOT NULL
+                );
+            """)
+            db.execute("INSERT INTO site_state VALUES ('Homepage', 1, ?, 'Online', '', 200, 125, 1)",
+                       (STAMP,))
+            db.execute("INSERT INTO baseline_links VALUES ('Homepage', ?, ?)", NOTICE)
+            db.execute("INSERT INTO link_changes VALUES (1, 'Homepage', 'Removed', ?, ?, ?)",
+                       (STAMP, *RESULTS))
+        upgraded = MonitorStore(path)
+        rows, count = upgraded.history("Found", "Homepage", "", None)
+        self.assertEqual((count, rows[0]["checked_at"], rows[0]["url"]), (1, STAMP, NOTICE[1]))
+        self.assertEqual(upgraded.history("Removed", "Homepage", "", None)[1], 1)
+        self.assertEqual(upgraded.history("Unchanged", "Homepage", "", None)[1], 0)
+        self.assertIsNone(upgraded.record(online("Homepage", NOTICE)))
+        self.assertEqual(upgraded.history("Unchanged", "Homepage", "", None)[1], 1)
+
+
+class DashboardTests(unittest.TestCase):
+    def test_dashboard_controls_remain_responsive_during_scans(self):
+        with TemporaryDirectory(dir=".") as temp:
+            store = MonitorStore(Path(temp) / "db.sqlite3")
+            store.record(online("Homepage", NOTICE))
+            gate = threading.Event()
+            worker_ids = set()
+
+            def fake_check(site, _url):
+                worker_ids.add(threading.get_ident())
+                if not gate.wait(5):
+                    raise TimeoutError("Test did not release scanner")
+                return online(site, RESULTS)
+
+            app = MonitorApp(store)
+            app.update()
+            try:
+                with patch("sastrascan.scan_site", side_effect=fake_check) as scan, patch("sastrascan.notify"):
+                    self.assertEqual(app.timer_value.cget("text"), "Paused")
+                    app.site_rows["Homepage"].links.invoke()
+                    self.assertEqual(app.site_filter.get(), "Homepage")
+                    self.assertEqual(app.kind, "Found")
+                    self.assertEqual({row["url"] for row in app.history_rows.values()}, {NOTICE[1]})
+                    self.check_theme_switch(app, store)
+                    app.scan_button.invoke()
+                    app.update()
+                    self.assertEqual(app.pending, set(SITES))
+                    self.assertEqual(app.scan_button.cget("state"), "disabled")
+                    self.assertEqual(app.timer_value.cget("text"), "0 of 3")
+                    self.assertFalse(app.monitoring)
+                    gate.set()
+                    self.finish_round(app)
+                    self.assertEqual(scan.call_count, 3)
+                    self.assertNotIn(threading.get_ident(), worker_ids)
+                    self.assertEqual(app.timer_value.cget("text"), "Paused")
+                    app.toggle_button.invoke()
+                    self.assertTrue(app.monitoring)
+                    self.assertLessEqual(app.next_scan - time.monotonic(), INTERVAL)
+                    self.finish_round(app)
+                    self.assertEqual(app.timer_label.cget("text"), "Next check")
+                    app.next_scan = time.monotonic() - 1
+                    self.wait_for(app, lambda: scan.call_count == 9)
+                    self.finish_round(app)
+                    app.toggle_button.invoke()
+                    self.assertFalse(app.monitoring)
+                    app.tabs["Unchanged"].invoke()
+                    self.assertEqual({row["url"] for row in app.history_rows.values()}, {RESULTS[1]})
+                    app.tabs["Removed"].invoke()
+                    item, = app.tree.get_children()
+                    app.tree.selection_set(item)
+                    app.select_link()
+                    self.assertEqual(app.address.get(), NOTICE[1])
+                    with patch("sastrascan.webbrowser.open", return_value=True) as open_url:
+                        app.open_button.invoke()
+                        open_url.assert_called_once_with(NOTICE[1])
+                    path = Path(temp) / "filtered.csv"
+                    with patch("sastrascan.filedialog.asksaveasfilename", return_value=path), \
+                         patch("sastrascan.messagebox.showinfo") as exported:
+                        app.export_button.invoke()
+                        self.wait_for(app, lambda: not app.exporting)
+                        exported.assert_called_once()
+                    self.assertIn(NOTICE[1], path.read_text(encoding="utf-8-sig"))
+                    app.search.set("not present")
+                    self.wait_for(app, lambda: not app.tree.get_children())
+            finally:
+                gate.set()
+                app.close()
+                app.mainloop()
+
+    def check_theme_switch(self, app, store):
+        item, = app.tree.get_children()
+        app.tree.selection_set(item)
+        app.select_link()
+        self.assertEqual(app.theme_button.cget("text"), "Dark mode")
+        app.theme_button.invoke()
+        app.update()
+        self.assertEqual(app.theme_button.cget("text"), "Light mode")
+        self.assertEqual(app.style.lookup("Monitor.Treeview", "background"), SURFACE[1])
+        self.assertEqual(app.style.lookup("Monitor.Treeview", "foreground"), TEXT[1])
+        self.assertEqual(app.scan_button.cget("background"), SCAN_CONTROL[1])
+        self.assertEqual(app.site_filter.get(), "Homepage")
+        self.assertEqual(app.address.get(), NOTICE[1])
+        self.assertEqual(MonitorStore(store.path).appearance(), "Dark")
+        popup = app.tk.call("ttk::combobox::PopdownWindow", str(app.site_filter))
+        self.assertEqual(app.tk.call(f"{popup}.f.l", "cget", "-background"), SURFACE[1])
+        app.theme_button.invoke()
+        self.assertEqual(app.theme_button.cget("text"), "Dark mode")
+        self.assertEqual(app.style.lookup("Monitor.Treeview", "background"), SURFACE[0])
+        self.assertEqual(store.appearance(), "Light")
+
+    def finish_round(self, app):
+        self.wait_for(app, lambda: not app.pending)
+
+    def wait_for(self, app, condition):
+        deadline = time.monotonic() + 5
+        while not condition() and time.monotonic() < deadline:
+            app.update()
+            time.sleep(0.01)
+        self.assertTrue(condition())
+
+
+if __name__ == "__main__":
+    unittest.main()
