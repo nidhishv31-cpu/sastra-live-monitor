@@ -2,3 +2,6 @@ customtkinter==5.2.2
 requests>=2.32.4,<3
 beautifulsoup4>=4.13,<5
 winotify==1.1.0
+croniter>=6.0,<7
+tzdata>=2025.2
+mcp>=1.13,<2

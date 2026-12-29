@@ -1,5 +1,6 @@
 """SASTRA Live Monitor, a desktop monitor for three public SASTRA pages."""
 
+import argparse
 import csv
 import json
 import logging
@@ -11,6 +12,7 @@ import threading
 import time
 import tkinter as tk
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -18,10 +20,13 @@ from pathlib import Path
 from queue import Empty, Queue
 from tkinter import filedialog, messagebox, ttk
 from urllib.parse import urldefrag, urljoin, urlsplit
+from uuid import uuid4
 
 import customtkinter as ctk
 import requests
 from bs4 import BeautifulSoup
+
+from sastra_schedule import ScanSchedule, configure_background_task
 
 
 APP_NAME = "SASTRA Live Monitor"
@@ -192,6 +197,20 @@ class MonitorStore:
                     name TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS scan_schedule (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    enabled INTEGER NOT NULL,
+                    expression TEXT NOT NULL,
+                    time_zone TEXT NOT NULL,
+                    background INTEGER NOT NULL,
+                    next_run_at TEXT,
+                    last_run_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS scan_lease (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    token TEXT,
+                    expires_at TEXT
+                );
             """)
             db.execute("BEGIN IMMEDIATE")
             if "baseline_checked_at" not in {row["name"] for row in db.execute("PRAGMA table_info(site_state)")}:
@@ -221,6 +240,72 @@ class MonitorStore:
                    ON CONFLICT(name) DO UPDATE SET value = excluded.value""",
                 (mode,),
             )
+
+    def schedule(self, db=None):
+        if db is None:
+            with closing(self.connect()) as connection:
+                return self.schedule(connection)
+        row = db.execute(
+            "SELECT enabled, expression, time_zone, background, next_run_at, last_run_at "
+            "FROM scan_schedule WHERE id = 1"
+        ).fetchone()
+        if row is None:
+            return ScanSchedule()
+        values = dict(row)
+        values["enabled"] = bool(values["enabled"])
+        values["background"] = bool(values["background"])
+        return ScanSchedule(**values)
+
+    def save_schedule(self, schedule, now=None):
+        now = now or datetime.now(timezone.utc)
+        next_run = schedule.next_after(now)
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            previous = self.schedule(db)
+            same_timing = (previous.enabled and previous.expression == schedule.expression
+                           and previous.time_zone == schedule.time_zone)
+            if same_timing and previous.next_run_at:
+                next_run = previous.next_run_at
+            db.execute(
+                """INSERT INTO scan_schedule (id, enabled, expression, time_zone, background,
+                                              next_run_at, last_run_at)
+                   VALUES (1, ?, ?, ?, ?, ?, NULL)
+                   ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled,
+                   expression = excluded.expression, time_zone = excluded.time_zone,
+                   background = excluded.background, next_run_at = excluded.next_run_at""",
+                (schedule.enabled, schedule.expression, schedule.time_zone, schedule.background,
+                 next_run if schedule.enabled else None),
+            )
+            return self.schedule(db)
+
+    def claim_scan(self, *, scheduled=False, background=False, now=None):
+        """Coordinate the dashboard, Windows task and MCP; advance a due schedule once."""
+        now = now or datetime.now(timezone.utc)
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if scheduled:
+                schedule = self.schedule(db)
+                if not schedule.due(now) or (background and not schedule.background):
+                    return None
+            lease = db.execute("SELECT expires_at FROM scan_lease WHERE id = 1").fetchone()
+            if lease and datetime.fromisoformat(lease["expires_at"]) > now:
+                return None
+            token = uuid4().hex
+            expires_at = (now + timedelta(minutes=5)).isoformat()
+            db.execute(
+                """INSERT INTO scan_lease (id, token, expires_at) VALUES (1, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET token = excluded.token,
+                   expires_at = excluded.expires_at""",
+                (token, expires_at),
+            )
+            if scheduled:
+                db.execute("UPDATE scan_schedule SET next_run_at = ?, last_run_at = ? WHERE id = 1",
+                           (schedule.next_after(now), now.isoformat()))
+            return token
+
+    def release_scan(self, token):
+        with closing(self.connect()) as db, db:
+            db.execute("DELETE FROM scan_lease WHERE id = 1 AND token = ?", (token,))
 
     def import_legacy(self, directories):
         """Seed missing SQLite baselines from the original script's JSON files."""
@@ -384,6 +469,19 @@ def run_site_check(store, events, site, url):
         events.put((site, scan, None))
 
 
+def run_scan_round(store, token, events):
+    try:
+        with ThreadPoolExecutor(max_workers=len(SITES), thread_name_prefix="sastra-check") as pool:
+            checks = [pool.submit(run_site_check, store, events, site, url) for site, url in SITES.items()]
+            for check in checks:
+                check.result()
+    finally:
+        try:
+            store.release_scan(token)
+        finally:
+            events.put((None, None, None))
+
+
 def write_csv(path, rows):
     with open(path, "w", encoding="utf-8-sig", newline="") as file:
         writer = csv.writer(file)
@@ -521,6 +619,11 @@ class MonitorApp(ctk.CTk):
         self.next_scan = None
         self.exporting = False
         self.errors = {}
+        self.scan_message = ""
+        self.scan_active = False
+        self.scan_schedule = store.schedule()
+        self.next_shared_check = 0
+        self.shared_states = {}
         self.page = 0
         self.kind = "Found"
         self.search_after = None
@@ -534,13 +637,7 @@ class MonitorApp(ctk.CTk):
         self.build_websites()
         self.build_history()
         self.apply_native_theme()
-        for site, state in self.store.states().items():
-            self.site_rows[site].update(
-                state["status"] or "Waiting", state["checked_at"], state["http_code"],
-                state["response_ms"], state["link_count"],
-            )
-            if state["detail"]:
-                self.errors[site] = state["detail"]
+        self.sync_shared_state()
         self.refresh_history()
         self.refresh_controls()
         self.bind("<Control-f>", self.focus_search)
@@ -592,9 +689,11 @@ class MonitorApp(ctk.CTk):
         for column, width in enumerate((143, 150, 176, 87), 1):
             panel.columnconfigure(column, minsize=native_pixels(panel, width))
         label(panel, "Websites", 19, bold=True).grid(row=0, column=0, sticky="w", padx=16, pady=(8, 3))
-        label(panel, f"{len(SITES)} public websites", color=MUTED).grid(
-            row=0, column=1, columnspan=4, sticky="e", padx=16, pady=(8, 3),
-        )
+        utilities = ctk.CTkFrame(panel, fg_color="transparent")
+        utilities.grid(row=0, column=1, columnspan=4, sticky="e", padx=16, pady=(5, 3))
+        self.schedule_button = DashboardButton(utilities, "Schedule", self.open_schedule, background=INSET)
+        self.schedule_button.pack(side="left", padx=(0, 6))
+        DashboardButton(utilities, "Codex MCP", self.open_codex_setup, background=INSET).pack(side="left")
         ctk.CTkFrame(panel, fg_color=INSET, height=25, corner_radius=0).grid(
             row=1, column=0, columnspan=5, sticky="ew", padx=1,
         )
@@ -860,6 +959,8 @@ class MonitorApp(ctk.CTk):
             messagebox.showwarning(APP_NAME, "Windows could not open the default browser.", parent=self)
 
     def toggle_monitoring(self):
+        if self.scan_schedule.enabled:
+            return
         self.monitoring = not self.monitoring
         if self.monitoring:
             self.next_scan = time.monotonic() + INTERVAL
@@ -868,43 +969,102 @@ class MonitorApp(ctk.CTk):
             self.next_scan = None
         self.refresh_controls()
 
-    def start_scan(self):
-        if self.pending or self.closing:
+    def start_scan(self, *, scheduled=False):
+        if self.scan_active or self.closing:
             return
+        try:
+            token = self.store.claim_scan(scheduled=scheduled)
+        except (sqlite3.Error, ValueError):
+            LOG.exception("Could not start a scan")
+            self.scan_message = "Could not start the scan. See monitor.log."
+            if self.monitoring:
+                self.next_scan = time.monotonic() + 5
+            return
+        if not token:
+            if not scheduled:
+                self.scan_message = "A scan is already running or finishing in another process."
+                if self.monitoring:
+                    self.next_scan = time.monotonic() + 5
+            return
+        self.scan_active = True
+        self.scan_message = ""
         self.pending = set(SITES)
         self.errors.clear()
         if self.monitoring:
             self.next_scan = time.monotonic() + INTERVAL
-        for site, url in SITES.items():
+        for site in SITES:
             self.site_rows[site].update("Checking…")
-            threading.Thread(target=run_site_check, args=(self.store, self.events, site, url),
-                             name=f"scan-{site}", daemon=True).start()
+        threading.Thread(target=run_scan_round, args=(self.store, token, self.events),
+                         name="dashboard-scan", daemon=True).start()
         self.refresh_controls()
+
+    def open_schedule(self):
+        ScheduleDialog(self)
+
+    def open_codex_setup(self):
+        show_codex_setup(self)
+
+    def update_schedule(self, schedule):
+        self.scan_schedule = schedule
+        if schedule.enabled:
+            self.monitoring = False
+            self.next_scan = None
+        self.refresh_controls()
+
+    def sync_shared_state(self):
+        schedule = self.store.schedule()
+        if schedule != self.scan_schedule:
+            self.update_schedule(schedule)
+        if self.scan_active:
+            return False
+        states = self.store.states()
+        changed = states != self.shared_states
+        for site, state in states.items():
+            if self.shared_states.get(site) == state:
+                continue
+            self.site_rows[site].update(
+                state["status"] or "Waiting", state["checked_at"], state["http_code"],
+                state["response_ms"], state["link_count"],
+            )
+            if state["detail"]:
+                self.errors[site] = state["detail"]
+            else:
+                self.errors.pop(site, None)
+        self.shared_states = states
+        if changed:
+            self.scan_message = ""
+        return changed
 
     def refresh_controls(self):
         if self.closing:
             caption, timer = "Closing", "Finishing"
-        elif self.pending:
+        elif self.scan_active:
             caption, timer = "Current check", f"{len(SITES) - len(self.pending)} of {len(SITES)}"
+        elif self.scan_schedule.enabled and self.scan_schedule.next_run_at:
+            next_local = datetime.fromisoformat(self.scan_schedule.next_run_at).astimezone()
+            caption, timer = f"Next {next_local:%d %b} (local)", next_local.strftime("%H:%M")
         elif self.monitoring:
             remaining = max(0, math.ceil(self.next_scan - time.monotonic()))
             minutes, seconds = divmod(remaining, 60)
             caption, timer = "Next check", f"{minutes:02d}:{seconds:02d}"
         else:
             caption, timer = "Monitoring", "Paused"
-        if self.errors:
+        if self.scan_message:
+            detail = self.scan_message
+        elif self.errors:
             site = next(name for name in SITES if name in self.errors)
             remaining = len(self.errors) - 1
             detail = f"{site}: {self.errors[site]}" + (f"  (+{remaining} more)" if remaining else "")
         else:
             detail = "Click a count in Links to see the results of that website’s last successful check."
-        state = (self.monitoring, self.closing, caption, timer, detail)
+        state = (self.monitoring, self.closing, self.scan_schedule.enabled, caption, timer, detail)
         if state == self.control_state:
             return
         self.control_state = state
         self.toggle_button.configure(text="Stop monitoring" if self.monitoring else "Start monitoring",
-                                     state="disabled" if self.closing else "normal")
-        self.scan_button.configure(state="disabled" if self.pending or self.closing else "normal")
+                                     state="disabled" if self.closing or self.scan_schedule.enabled else "normal")
+        self.scan_button.configure(state="disabled" if self.scan_active or self.closing else "normal")
+        self.schedule_button.configure(text="Schedule on" if self.scan_schedule.enabled else "Schedule")
         self.timer_label.configure(text=caption)
         self.timer_value.configure(text=timer)
         self.issue_label.configure(text=detail)
@@ -916,6 +1076,10 @@ class MonitorApp(ctk.CTk):
                 site, scan, error = self.events.get_nowait()
             except Empty:
                 break
+            if site is None:
+                self.scan_active = False
+                self.pending.clear()
+                continue
             self.pending.discard(site)
             if error:
                 self.errors[site] = error
@@ -939,12 +1103,20 @@ class MonitorApp(ctk.CTk):
                 title, detail = export_result
                 alert = messagebox.showinfo if title == "CSV exported" else messagebox.showerror
                 alert(title, detail, parent=self)
-        if self.closing and not self.pending and not self.exporting:
+        if self.closing and not self.scan_active and not self.exporting:
             self.destroy()
             return
+        if not self.closing and time.monotonic() >= self.next_shared_check:
+            self.next_shared_check = time.monotonic() + 1
+            try:
+                changed = self.sync_shared_state() or changed
+                if self.scan_schedule.due(datetime.now(timezone.utc)):
+                    self.start_scan(scheduled=True)
+            except sqlite3.Error:
+                LOG.exception("Could not refresh scan state")
         if changed and not self.closing:
             self.refresh_history()
-        if self.monitoring and not self.pending and time.monotonic() >= self.next_scan:
+        if self.monitoring and not self.scan_active and time.monotonic() >= self.next_scan:
             self.start_scan()
         self.refresh_controls()
         self.after(100, self.tick)
@@ -979,23 +1151,232 @@ class MonitorApp(ctk.CTk):
         self.refresh_controls()
 
 
-def main(data_dir=None):
+class DashboardDialog(ctk.CTkToplevel):
+    def __init__(self, parent, title, width):
+        super().__init__(parent, fg_color=SURFACE)
+        self.withdraw()
+        self.native_buttons = []
+        self.minimum_width = width
+        self.title(title)
+        self.transient(parent)
+        self.resizable(False, False)
+        self.body = ctk.CTkFrame(self, fg_color="transparent")
+        self.body.pack(fill="both", expand=True, padx=22, pady=18)
+        label(self.body, title, 21, bold=True).pack(anchor="w")
+        self.bind("<Escape>", lambda _event: self.close())
+
+    def show(self):
+        self.update_idletasks()
+        scale = ctk.ScalingTracker.get_window_scaling(self)
+        width = max(self.minimum_width, math.ceil(self.body.winfo_reqwidth() / scale) + 44)
+        height = math.ceil(self.body.winfo_reqheight() / scale) + 36
+        self.geometry(f"{width}x{height}")
+        self.deiconify()
+        self.grab_set()
+        self.focus()
+
+    def close(self):
+        self.destroy()
+
+
+class ScheduleDialog(DashboardDialog):
+    def __init__(self, app):
+        super().__init__(app, "Scan schedule", 520)
+        self.app = app
+        current = app.scan_schedule
+        self.enabled = tk.BooleanVar(self, current.enabled)
+        self.background = tk.BooleanVar(self, current.background)
+        self.expression = tk.StringVar(self, current.expression)
+        self.time_zone = tk.StringVar(self, current.time_zone)
+        self.outcome = Queue()
+        self.saving = False
+        self.protocol("WM_DELETE_WINDOW", self.close)
+
+        self.checkbox("Enable scheduled scans", self.enabled)
+        fields = ctk.CTkFrame(self.body, fg_color="transparent")
+        fields.pack(fill="x", pady=(9, 0))
+        fields.columnconfigure((0, 1), weight=1, uniform="fields")
+        for column, (title, value) in enumerate((("Cron expression", self.expression),
+                                                 ("IANA time zone", self.time_zone))):
+            label(fields, title, bold=True).grid(row=0, column=column, sticky="w", padx=(0, 9))
+            ctk.CTkEntry(fields, textvariable=value, fg_color=SURFACE, text_color=TEXT,
+                         border_color=LINE, height=34).grid(row=1, column=column, sticky="ew", padx=(0, 9))
+        label(self.body, "Minute, hour, day of month, month, day of week", color=MUTED).pack(anchor="w")
+        presets = ctk.CTkFrame(self.body, fg_color="transparent")
+        presets.pack(fill="x", pady=(4, 7))
+        for title, expression in (("Every hour", "0 * * * *"), ("Weekdays at 09:00", "0 9 * * 1-5")):
+            control = DashboardButton(presets, title, lambda value=expression: self.expression.set(value),
+                                      background=INSET)
+            control.pack(side="left", padx=(0, 6))
+        self.checkbox("Run when the app is closed", self.background)
+        label(self.body, "Windows must be awake and you must be signed in.", color=MUTED).pack(anchor="w")
+        if current.last_run_at:
+            last = current.format_time(current.last_run_at)
+            label(self.body, f"Last scheduled run  {last} ({current.time_zone})", color=MUTED).pack(anchor="w")
+        self.preview = label(self.body, color=TEAL, wraplength=470, justify="left")
+        self.preview.pack(fill="x", pady=(8, 6))
+
+        actions = ctk.CTkFrame(self.body, fg_color="transparent")
+        actions.pack(fill="x")
+        self.save_button = DashboardButton(actions, "Save schedule", self.save, background=PALE_TEAL)
+        self.save_button.pack(side="right")
+        DashboardButton(actions, "Cancel", self.close, background=INSET).pack(side="right", padx=(0, 8))
+        for value in (self.expression, self.time_zone, self.enabled):
+            value.trace_add("write", self.refresh_preview)
+        self.refresh_preview()
+        self.show()
+
+    def checkbox(self, text, variable):
+        surface, text_color, focus = map(native_color, (SURFACE, TEXT, FOCUS))
+        check = tk.Checkbutton(
+            self.body, text=text, variable=variable, font=native_font(self, 13, "bold"),
+            bg=surface, fg=text_color, selectcolor=native_color(INSET),
+            activebackground=surface, activeforeground=text_color,
+            highlightbackground=surface, highlightcolor=focus, takefocus=True, anchor="w",
+        )
+        check.pack(anchor="w", pady=(6, 0))
+
+    def settings(self):
+        return ScanSchedule(self.enabled.get(), " ".join(self.expression.get().split()),
+                            self.time_zone.get().strip(), self.background.get())
+
+    def refresh_preview(self, *_args):
+        if self.saving:
+            return
+        schedule = self.settings()
+        try:
+            upcoming = schedule.format_time(schedule.next_after(datetime.now(timezone.utc)))
+        except ValueError as exc:
+            self.preview.configure(text=str(exc), text_color=RED)
+            self.save_button.configure(state="disabled")
+        else:
+            prefix = "Next run" if schedule.enabled else "Next run if enabled"
+            self.preview.configure(text=f"{prefix}  {upcoming} ({schedule.time_zone})", text_color=TEAL)
+            self.save_button.configure(state="normal")
+
+    def save(self):
+        self.saving = True
+        self.save_button.configure(state="disabled")
+        self.preview.configure(text="Saving schedule…", text_color=MUTED)
+        threading.Thread(target=self.save_settings, args=(self.settings(),),
+                         name="schedule-settings", daemon=True).start()
+        self.after(100, self.poll_save)
+
+    def save_settings(self, schedule):
+        store = self.app.store
+        saved = None
+        background = schedule.enabled and schedule.background
+        try:
+            previous = store.schedule()
+            if background:
+                configure_background_task(True, Path(__file__).resolve(), store.path.parent)
+            saved = store.save_schedule(schedule)
+            if previous.enabled and previous.background and not background:
+                configure_background_task(False, Path(__file__).resolve(), store.path.parent)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            LOG.exception("Could not apply scan schedule")
+            self.outcome.put((saved, str(exc)))
+        else:
+            self.outcome.put((saved, None))
+
+    def poll_save(self):
+        try:
+            schedule, error = self.outcome.get_nowait()
+        except Empty:
+            self.after(100, self.poll_save)
+            return
+        self.saving = False
+        if schedule:
+            self.app.update_schedule(schedule)
+        if error:
+            self.preview.configure(text=error, text_color=RED)
+            self.save_button.configure(state="normal")
+        else:
+            self.close()
+
+    def close(self):
+        if not self.saving:
+            super().close()
+
+
+def show_codex_setup(app):
+    dialog = DashboardDialog(app, "Connect to Codex", 535)
+    label(dialog.body, "Connect the app’s local MCP server to scan or inspect links from Codex.",
+          color=MUTED, wraplength=470, justify="left").pack(anchor="w", pady=(4, 8))
+    python = str(Path(sys.executable).with_name("python.exe"))
+    script = str(Path(__file__).resolve().with_name("sastra_mcp.py"))
+    server_args = [script, "--data-dir", str(app.store.path.parent.resolve())]
+    arguments = ["'" + arg.replace("'", "''") + "'" for arg in (python, *server_args)]
+    command = "codex mcp add sastra-live-monitor -- " + " ".join(arguments)
+    config = (
+        "[mcp_servers.sastra-live-monitor]\n"
+        f"command = {json.dumps(python, ensure_ascii=False)}\n"
+        f"args = {json.dumps(server_args, ensure_ascii=False)}\n"
+    )
+    label(dialog.body, "Copy the command for PowerShell or the TOML for your Codex MCP settings.",
+          wraplength=470, justify="left").pack(anchor="w")
+    controls = ctk.CTkFrame(dialog.body, fg_color="transparent")
+    controls.pack(fill="x", pady=(9, 6))
+    feedback = label(dialog.body, "After adding the server, start a new Codex session.", color=MUTED)
+    feedback.pack(anchor="w")
+
+    def copy(text, confirmation):
+        dialog.clipboard_clear()
+        dialog.clipboard_append(text)
+        feedback.configure(text=confirmation, text_color=TEAL)
+
+    for title, content, confirmation in (
+        ("Copy PowerShell command", command, "Command copied. Run it in PowerShell."),
+        ("Copy TOML", config, "Configuration copied. Add it to your Codex config.toml."),
+    ):
+        DashboardButton(controls, title, lambda text=content, msg=confirmation: copy(text, msg),
+                        background=PALE_TEAL).pack(side="left", padx=(0, 7))
+    DashboardButton(controls, "Close", dialog.close, background=INSET).pack(side="right")
+    dialog.show()
+
+
+def open_store(data_dir=None):
     if data_dir is None:
         data_dir = Path(os.environ.get("LOCALAPPDATA", Path.home())) / APP_NAME
+    data_dir.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        filename=data_dir / "monitor.log", encoding="utf-8", level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
+    store = MonitorStore(data_dir / "monitor.sqlite3")
+    store.import_legacy(LEGACY_DIRS)
+    return store
+
+
+def run_scheduled_check(store):
+    if not store.schedule().due(datetime.now(timezone.utc)):
+        return False
+    token = store.claim_scan(scheduled=True, background=True)
+    if not token:
+        return False
+    run_scan_round(store, token, Queue())
+    return True
+
+
+def main(data_dir=None, scheduled=False):
     try:
-        data_dir.mkdir(parents=True, exist_ok=True)
-        logging.basicConfig(
-            filename=data_dir / "monitor.log", encoding="utf-8", level=logging.INFO,
-            format="%(asctime)s %(levelname)s %(message)s",
-        )
-        store = MonitorStore(data_dir / "monitor.sqlite3")
-        store.import_legacy(LEGACY_DIRS)
+        store = open_store(data_dir)
     except (OSError, sqlite3.Error) as exc:
+        if scheduled:
+            LOG.exception("Could not open the monitor data folder for a scheduled scan")
+            return 1
         root = tk.Tk()
         root.withdraw()
         messagebox.showerror(APP_NAME, f"Could not open the monitor data folder.\n\n{exc}", parent=root)
         root.destroy()
         return 1
+    if scheduled:
+        try:
+            run_scheduled_check(store)
+        except (sqlite3.Error, ValueError):
+            LOG.exception("Scheduled scan could not run")
+            return 1
+        return 0
     try:
         register_windows_notifications()
     except OSError:
@@ -1005,4 +1386,8 @@ def main(data_dir=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-dir", type=Path, help="Use a different SQLite data folder")
+    parser.add_argument("--scheduled", action="store_true", help="Run a due background scan and exit")
+    options = parser.parse_args()
+    sys.exit(main(options.data_dir, options.scheduled))

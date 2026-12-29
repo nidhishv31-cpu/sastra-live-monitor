@@ -27,9 +27,44 @@ py -m venv .venv
 
 Double-click **Launch SASTRA Live Monitor.cmd**, or run `.\.venv\Scripts\python.exe sastrascan.py` in PowerShell.
 
-The app opens paused. Select **Start monitoring** for an immediate check and automatic checks while the app is open, or **Scan now** for a single check. Select **Stop monitoring** to stop scheduled checks. An active check finishes.
+On a fresh installation the app opens paused. Select **Start monitoring** for an immediate check and automatic checks every 120 seconds while the app is open, or **Scan now** for a single check. Select **Stop monitoring** to pause the 120-second cycle. An active check finishes.
 
 Select **Dark mode** in the top-right corner to switch themes, and **Light mode** to switch back. The app remembers your choice.
+
+## Schedule scans
+
+1. Select **Schedule** above the website list and check **Enable scheduled scans**.
+2. Pick a preset or enter a five-field cron expression. For example, `0 9 * * 1-5` runs at 09:00 Monday through Friday, and `*/15 * * * *` runs every 15 minutes.
+3. Enter an IANA time zone such as `Asia/Kolkata`, `America/New_York`, or `UTC`. Check the next-run preview and select **Save schedule**.
+
+The saved schedule replaces the 120-second cycle until you disable it. **Scan now** remains available. To pause scheduled scans, clear **Enable scheduled scans** and save.
+
+For background scans, check **Run when the app is closed**. The app registers a task under your Windows account. Your PC must be awake and you must be signed in. After a missed run, the next available check runs once and resumes the cron schedule. With the background option off, scheduled checks run while the app is open. [Windows Task Scheduler documentation](https://learn.microsoft.com/en-us/windows/win32/taskschd/time-trigger-example--xml-)
+
+## Connect to Codex over MCP
+
+Install the updated dependencies from `requirements.txt`, then choose **Codex MCP** above the website list.
+
+- Select **Copy PowerShell command** and run the copied command. The app generates absolute paths to the Python environment and MCP server.
+- Select **Copy TOML** to add the server directly to `~/.codex/config.toml`. This is an alternative to running the command.
+
+If you already have the Codex CLI, you can also run this from the project folder.
+
+```powershell
+$pythonPath = (Resolve-Path .\.venv\Scripts\python.exe).Path
+$mcpPath = (Resolve-Path .\sastra_mcp.py).Path
+codex mcp add sastra-live-monitor -- $pythonPath $mcpPath
+codex mcp list
+```
+
+Start a new Codex session. Try “Show the latest SASTRA website status” or “List the latest added links for Homepage.” The server uses local stdio and the dashboard’s SQLite database. The desktop window can be closed. [Codex MCP setup guide](https://developers.openai.com/codex/mcp)
+
+| MCP tool | What it does |
+| --- | --- |
+| `get_website_status` | Reads the most recent check for each website. |
+| `list_links` | Reads Found, Added, Removed, or Unchanged links with optional website, search, and time filters. |
+| `get_scan_schedule` | Reads the saved cron schedule and its last and next run. |
+| `scan_now` | Starts one check and saves the results. It may send Windows notifications. |
 
 ## History and alerts
 

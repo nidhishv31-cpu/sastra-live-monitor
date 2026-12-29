@@ -6,6 +6,7 @@ import time
 import unittest
 from contextlib import closing
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
@@ -14,8 +15,9 @@ from requests.exceptions import ConnectionError, SSLError, Timeout
 
 from sastrascan import (
     INTERVAL, MAX_PAGE_BYTES, SCAN_CONTROL, SITES, SURFACE, TEXT,
-    MonitorApp, MonitorStore, ScanResult, scan_site, write_csv,
+    MonitorApp, MonitorStore, ScanResult, ScheduleDialog, run_scheduled_check, scan_site, write_csv,
 )
+from sastra_schedule import ScanSchedule
 
 
 STAMP = "2026-01-02T03:04:05+00:00"
@@ -205,6 +207,41 @@ class StoreTests(unittest.TestCase):
         self.assertIsNone(upgraded.record(online("Homepage", NOTICE)))
         self.assertEqual(upgraded.history("Unchanged", "Homepage", "", None)[1], 1)
 
+    def test_schedule_validates_cron_and_matches_the_chosen_time_zone(self):
+        friday = datetime(2026, 12, 25, 6, tzinfo=timezone.utc)
+        schedule = ScanSchedule(enabled=True)
+        saved = self.store.save_schedule(schedule, now=friday)
+        self.assertEqual(saved.next_run_at, "2026-12-28T03:30:00+00:00")
+        self.assertEqual(MonitorStore(self.store.path).schedule(), saved)
+        for invalid in (replace(schedule, expression="30 9"),
+                        replace(schedule, expression="0 9 31 2 *"),
+                        replace(schedule, time_zone="Not/AZone")):
+            with self.subTest(settings=invalid), self.assertRaises(ValueError):
+                self.store.save_schedule(invalid, now=friday)
+        self.assertEqual(self.store.schedule(), saved)
+
+    def test_dashboard_and_background_processes_share_one_due_scan(self):
+        now = datetime.now(timezone.utc)
+        schedule = ScanSchedule(enabled=True, expression="* * * * *")
+        self.store.save_schedule(schedule, now=now - timedelta(minutes=3))
+        self.assertFalse(run_scheduled_check(self.store))
+        self.store.save_schedule(replace(schedule, background=True), now=now)
+        other = MonitorStore(self.store.path)
+        token = other.claim_scan(now=now)
+        self.assertIsNotNone(token)
+        self.assertFalse(run_scheduled_check(self.store))
+        self.assertIsNone(other.schedule().last_run_at)
+        self.store.release_scan(token)
+        with patch("sastrascan.scan_site", side_effect=lambda site, _url: online(site, NOTICE)) as scan:
+            self.assertTrue(run_scheduled_check(self.store))
+            self.assertFalse(run_scheduled_check(other))
+            self.assertEqual(scan.call_count, len(SITES))
+        self.assertIsNotNone(other.schedule().last_run_at)
+        self.assertTrue(all(row["status"] == "Online" for row in other.states().values()))
+        token = other.claim_scan()
+        self.assertIsNotNone(token)
+        other.release_scan(token)
+
 
 class DashboardTests(unittest.TestCase):
     def test_dashboard_controls_remain_responsive_during_scans(self):
@@ -270,6 +307,16 @@ class DashboardTests(unittest.TestCase):
                     self.assertIn(NOTICE[1], path.read_text(encoding="utf-8-sig"))
                     app.search.set("not present")
                     self.wait_for(app, lambda: not app.tree.get_children())
+                    dialog = ScheduleDialog(app)
+                    dialog.expression.set("invalid")
+                    self.assertEqual(dialog.save_button.cget("state"), "disabled")
+                    dialog.expression.set("0 * * * *")
+                    dialog.enabled.set(True)
+                    dialog.save_button.invoke()
+                    self.wait_for(app, lambda: app.scan_schedule.enabled)
+                    self.assertEqual(app.toggle_button.cget("state"), "disabled")
+                    self.assertEqual(app.scan_button.cget("state"), "normal")
+                    self.assertEqual(store.schedule().expression, "0 * * * *")
             finally:
                 gate.set()
                 app.close()
@@ -297,7 +344,7 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(store.appearance(), "Light")
 
     def finish_round(self, app):
-        self.wait_for(app, lambda: not app.pending)
+        self.wait_for(app, lambda: not app.scan_active)
 
     def wait_for(self, app, condition):
         deadline = time.monotonic() + 5
