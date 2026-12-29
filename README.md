@@ -1,11 +1,12 @@
 # SASTRA Live Monitor
 
-SASTRA Live Monitor is a Windows desktop app that checks the public SASTRA homepage, PWI page, and Exam Results page every 120 seconds. It records link changes in SQLite and alerts you when a site becomes unreachable or recovers.
+SASTRA Live Monitor is a Windows desktop app that checks the public SASTRA homepage, PWI page, and Exam Results page. The React and TypeScript dashboard runs in Electron and connects to the Python monitor over local stdio. It shows site status, response times, and link changes stored in SQLite.
 
 ## Requirements
 
 - Windows 10 or 11.
 - Python **3.10 or newer** with Tkinter and pip. Development and tests used Python **3.14.6**.
+- Node.js **22.12 or newer** with npm for the Electron dashboard. Development and builds used Node.js **24.18.0** and npm **11.16.0**.
 - Python packages listed in [requirements.txt](requirements.txt). Tkinter and SQLite come with the standard Windows Python installer.
 
 ## Install and launch
@@ -23,17 +24,24 @@ Create a virtual environment and install the dependencies. If your Python comman
 py --version
 py -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+npm.cmd --prefix desktop ci
+npm.cmd --prefix desktop run setup:desktop
+npm.cmd --prefix desktop run build
 ```
 
-Double-click **Launch SASTRA Live Monitor.cmd**, or run `.\.venv\Scripts\python.exe sastrascan.py` in PowerShell.
+Double-click **Launch SASTRA Live Monitor.cmd**, or run `npm.cmd --prefix desktop start` in PowerShell.
+
+The classic Python window is also available through `.\.venv\Scripts\python.exe sastrascan.py`. Both interfaces use the same SQLite data folder.
 
 On a fresh installation the app opens paused. Select **Start monitoring** for an immediate check and automatic checks every 120 seconds while the app is open, or **Scan now** for a single check. Select **Stop monitoring** to pause the 120-second cycle. An active check finishes.
 
-Select **Dark mode** in the top-right corner to switch themes, and **Light mode** to switch back. The app remembers your choice.
+Use the moon or sun button in the top-right corner to switch themes. The app remembers your choice.
+
+On **Overview**, select a bar in the 24-hour activity timeline or a row in **Recent checks** to inspect that scan. Select its added or removed count to open the links from that check. The timeline starts with the most recent saved status for each website when you first upgrade.
 
 ## Schedule scans
 
-1. Select **Schedule** above the website list and check **Enable scheduled scans**.
+1. Select **Schedule** in the sidebar and turn on **Enable scheduled scans**.
 2. Pick a preset or enter a five-field cron expression. For example, `0 9 * * 1-5` runs at 09:00 Monday through Friday, and `*/15 * * * *` runs every 15 minutes.
 3. Enter an IANA time zone such as `Asia/Kolkata`, `America/New_York`, or `UTC`. Check the next-run preview and select **Save schedule**.
 
@@ -43,10 +51,10 @@ For background scans, check **Run when the app is closed**. The app registers a 
 
 ## Connect to Codex over MCP
 
-Install the updated dependencies from `requirements.txt`, then choose **Codex MCP** above the website list.
+Install the updated dependencies from `requirements.txt`, then choose **Codex MCP** in the sidebar.
 
-- Select **Copy PowerShell command** and run the copied command. The app generates absolute paths to the Python environment and MCP server.
-- Select **Copy TOML** to add the server directly to `~/.codex/config.toml`. This is an alternative to running the command.
+- Select **PowerShell**, then **Copy command** and run the copied command. The app generates absolute paths to the Python environment and MCP server.
+- Select **TOML**, then **Copy TOML** to add the server directly to `~/.codex/config.toml`. This is an alternative to running the command.
 
 If you already have the Codex CLI, you can also run this from the project folder.
 
@@ -68,10 +76,10 @@ Start a new Codex session. Try “Show the latest SASTRA website status” or �
 
 ## History and alerts
 
-- In the **Links** column, click a website's count, such as **206 found**, to open its **Found** tab. It shows all links from that website's last successful check. **Unchanged** shows links with the same text and URL in both of the last two successful checks. It fills in when a successful check can compare against a saved baseline.
+- Select a website on **Overview**, then click its **found** count to open the **Found** view. It shows all links from that website's last successful check. **Unchanged** shows links with the same text and URL in both of the last two successful checks. It fills in when a successful check can compare against a saved baseline.
 - Select **Added** to see links that appeared or **Removed** to see links that disappeared. The website filter stays selected when you switch tabs.
 - Search matches link text and URLs. Filter by website or period, then select **Export CSV** to export all matching rows from the active tab. Dashboard timestamps use local time, and CSV timestamps use UTC.
-- Double-click a history row or select it and choose **Open link**. The website URLs in the status register also open in your default browser.
+- Click a link in the history table or the website address in the check inspector to open it in your default browser.
 - Windows notifications cover link changes, the first failed check in each outage, and recovery. The app registers its notification identity for the current Windows user.
 - The database and diagnostic log live in `%LOCALAPPDATA%\SASTRA Live Monitor`. On first use, the app imports any original JSON link baselines from `monitor_data` in this folder or in the adjacent `hallplan` folder. A first successful check without a saved baseline establishes one for that website.
 - The scanner checks public SASTRA HTTPS pages with certificate verification enabled. Failed checks preserve the last successful link baseline.
@@ -80,4 +88,5 @@ Start a new Codex session. Try “Show the latest SASTRA website status” or �
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest -v
+npm.cmd --prefix desktop run build
 ```

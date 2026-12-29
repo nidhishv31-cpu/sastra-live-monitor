@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 
 from requests.exceptions import ConnectionError, SSLError, Timeout
 
+from sastra_desktop import DesktopMonitor
 from sastrascan import (
     INTERVAL, MAX_PAGE_BYTES, SCAN_CONTROL, SITES, SURFACE, TEXT,
     MonitorApp, MonitorStore, ScanResult, ScheduleDialog, run_scheduled_check, scan_site, write_csv,
@@ -219,6 +220,44 @@ class StoreTests(unittest.TestCase):
             with self.subTest(settings=invalid), self.assertRaises(ValueError):
                 self.store.save_schedule(invalid, now=friday)
         self.assertEqual(self.store.schedule(), saved)
+
+    def test_timeline_samples_keep_scan_metrics_and_link_counts(self):
+        later = "2026-01-02T03:06:05+00:00"
+        failed = "2026-01-02T03:08:05+00:00"
+        self.store.record(online("Homepage", NOTICE))
+        self.store.record(replace(online("Homepage", RESULTS), checked_at=later, response_ms=320))
+        self.store.record(ScanResult("Homepage", failed, "SSL error", "Invalid certificate"))
+        reopened = MonitorStore(self.store.path)
+        samples = reopened.samples(STAMP)
+        self.assertEqual(reopened.sample_revision(), samples[-1]["id"])
+        self.assertEqual([(row["status"], row["response_ms"], row["added"], row["removed"])
+                          for row in samples], [("Online", 125, 0, 0), ("Online", 320, 1, 1),
+                                               ("SSL error", None, 0, 0)])
+        rows, count = reopened.history("Removed", "Homepage", "", None, checked_at=later)
+        self.assertEqual((count, rows[0]["url"]), (1, NOTICE[1]))
+        self.assertEqual(reopened.history("Removed", "Homepage", "", None, checked_at=failed)[1], 0)
+
+    def test_electron_bridge_records_a_manual_round_in_the_shared_database(self):
+        monitor = DesktopMonitor(self.store)
+        try:
+            def check(site, _url):
+                return replace(online(site, NOTICE), checked_at=datetime.now(timezone.utc).isoformat())
+
+            with patch("sastrascan.scan_site", side_effect=check) as scan:
+                monitor.scan_now()
+                monitor.scan_thread.join(5)
+                self.assertFalse(monitor.scan_thread.is_alive())
+            self.assertEqual(scan.call_count, len(SITES))
+            status = monitor.state()
+            self.assertIsNone(status["scanStarted"])
+            self.assertTrue(all(site["status"] == "Online" for site in status["sites"]))
+            self.assertEqual(len(monitor.timeline()["samples"]), len(SITES))
+            self.assertEqual(monitor.history(view="Found", site="Homepage")["total"], 1)
+            csv_path = self.path / "export.csv"
+            self.assertEqual(monitor.export_csv(csv_path, view="Found", site="Homepage"), 1)
+            self.assertIn(NOTICE[1], csv_path.read_text(encoding="utf-8-sig"))
+        finally:
+            monitor.close()
 
     def test_dashboard_and_background_processes_share_one_due_scan(self):
         now = datetime.now(timezone.utc)

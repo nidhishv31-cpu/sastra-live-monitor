@@ -211,6 +211,19 @@ class MonitorStore:
                     token TEXT,
                     expires_at TEXT
                 );
+                CREATE TABLE IF NOT EXISTS scan_samples (
+                    id INTEGER PRIMARY KEY,
+                    site TEXT NOT NULL REFERENCES site_state(site),
+                    checked_at TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    detail TEXT,
+                    http_code INTEGER,
+                    response_ms INTEGER,
+                    added INTEGER NOT NULL,
+                    removed INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS samples_by_time ON scan_samples (checked_at, id);
+                CREATE INDEX IF NOT EXISTS samples_by_site ON scan_samples (site, checked_at);
             """)
             db.execute("BEGIN IMMEDIATE")
             if "baseline_checked_at" not in {row["name"] for row in db.execute("PRAGMA table_info(site_state)")}:
@@ -220,6 +233,18 @@ class MonitorStore:
                 db.execute("ALTER TABLE baseline_links ADD COLUMN seen_before INTEGER NOT NULL DEFAULT 0")
             db.executemany("INSERT OR IGNORE INTO site_state(site) VALUES (?)",
                            ((site,) for site in SITES))
+            db.execute("""
+                INSERT INTO scan_samples (site, checked_at, status, detail, http_code, response_ms,
+                                          added, removed)
+                SELECT s.site, s.checked_at, s.status, s.detail, s.http_code, s.response_ms,
+                       (SELECT count(*) FROM link_changes
+                        WHERE site = s.site AND checked_at = s.checked_at AND kind = 'Added'),
+                       (SELECT count(*) FROM link_changes
+                        WHERE site = s.site AND checked_at = s.checked_at AND kind = 'Removed')
+                FROM site_state s
+                WHERE s.checked_at IS NOT NULL AND s.status IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM scan_samples p WHERE p.site = s.site)
+            """)
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=5)
@@ -342,6 +367,18 @@ class MonitorStore:
         with closing(self.connect()) as db:
             return {row["site"]: row for row in db.execute("SELECT * FROM site_state")}
 
+    def sample_revision(self):
+        with closing(self.connect()) as db:
+            return db.execute("SELECT coalesce(max(id), 0) FROM scan_samples").fetchone()[0]
+
+    def samples(self, since):
+        with closing(self.connect()) as db:
+            return db.execute(
+                """SELECT * FROM scan_samples WHERE checked_at >= ?
+                   ORDER BY checked_at, id""",
+                (since,),
+            ).fetchall()
+
     def record(self, scan):
         """Commit status, baseline and history together, then describe any toast."""
         with closing(self.connect()) as db, db:
@@ -379,6 +416,13 @@ class MonitorStore:
                  old["has_baseline"] or scan.links is not None,
                  old["baseline_checked_at"] if scan.links is None else scan.checked_at, scan.site),
             )
+            db.execute(
+                """INSERT INTO scan_samples (site, checked_at, status, detail, http_code,
+                                             response_ms, added, removed)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (scan.site, scan.checked_at, scan.status, scan.detail, scan.http_code, scan.response_ms,
+                 len(added) if old["has_baseline"] else 0, len(removed)),
+            )
 
         if scan.links is None:
             if old["status"] in (None, "Online"):
@@ -395,7 +439,7 @@ class MonitorStore:
             return "recovered", "Website is accessible again."
         return None
 
-    def history(self, kind, site, search, since, page=0):
+    def history(self, kind, site, search, since, page=0, *, checked_at=None):
         params = [kind]
         if kind in ("Found", "Unchanged"):
             source = """(SELECT b.site, ? AS kind, s.baseline_checked_at AS checked_at,
@@ -416,6 +460,9 @@ class MonitorStore:
         if since:
             clauses.append("checked_at >= ?")
             params.append(since)
+        if checked_at:
+            clauses.append("checked_at = ?")
+            params.append(checked_at)
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         query = f"SELECT site, kind, checked_at, label, url FROM {source}{where} ORDER BY {order}"
         with closing(self.connect()) as db, db:
@@ -480,6 +527,37 @@ def run_scan_round(store, token, events):
             store.release_scan(token)
         finally:
             events.put((None, None, None))
+
+
+def apply_scan_schedule(store, schedule):
+    previous = store.schedule()
+    background = schedule.enabled and schedule.background
+    script = Path(__file__).resolve()
+    if background:
+        configure_background_task(True, script, store.path.parent)
+    saved = store.save_schedule(schedule)
+    warning = None
+    if previous.enabled and previous.background and not background:
+        try:
+            configure_background_task(False, script, store.path.parent)
+        except OSError as exc:
+            warning = str(exc)
+            LOG.exception("Could not remove the disabled Windows scan task")
+    return saved, warning
+
+
+def codex_connection(data_dir):
+    python = str(Path(sys.executable).with_name("python.exe"))
+    script = str(Path(__file__).resolve().with_name("sastra_mcp.py"))
+    server_args = [script, "--data-dir", str(data_dir.resolve())]
+    arguments = ["'" + arg.replace("'", "''") + "'" for arg in (python, *server_args)]
+    command = "codex mcp add sastra-live-monitor -- " + " ".join(arguments)
+    config = (
+        "[mcp_servers.sastra-live-monitor]\n"
+        f"command = {json.dumps(python, ensure_ascii=False)}\n"
+        f"args = {json.dumps(server_args, ensure_ascii=False)}\n"
+    )
+    return {"command": command, "config": config}
 
 
 def write_csv(path, rows):
@@ -1263,21 +1341,11 @@ class ScheduleDialog(DashboardDialog):
         self.after(100, self.poll_save)
 
     def save_settings(self, schedule):
-        store = self.app.store
-        saved = None
-        background = schedule.enabled and schedule.background
         try:
-            previous = store.schedule()
-            if background:
-                configure_background_task(True, Path(__file__).resolve(), store.path.parent)
-            saved = store.save_schedule(schedule)
-            if previous.enabled and previous.background and not background:
-                configure_background_task(False, Path(__file__).resolve(), store.path.parent)
+            self.outcome.put(apply_scan_schedule(self.app.store, schedule))
         except (OSError, ValueError, sqlite3.Error) as exc:
             LOG.exception("Could not apply scan schedule")
-            self.outcome.put((saved, str(exc)))
-        else:
-            self.outcome.put((saved, None))
+            self.outcome.put((None, str(exc)))
 
     def poll_save(self):
         try:
@@ -1303,16 +1371,7 @@ def show_codex_setup(app):
     dialog = DashboardDialog(app, "Connect to Codex", 535)
     label(dialog.body, "Connect the app’s local MCP server to scan or inspect links from Codex.",
           color=MUTED, wraplength=470, justify="left").pack(anchor="w", pady=(4, 8))
-    python = str(Path(sys.executable).with_name("python.exe"))
-    script = str(Path(__file__).resolve().with_name("sastra_mcp.py"))
-    server_args = [script, "--data-dir", str(app.store.path.parent.resolve())]
-    arguments = ["'" + arg.replace("'", "''") + "'" for arg in (python, *server_args)]
-    command = "codex mcp add sastra-live-monitor -- " + " ".join(arguments)
-    config = (
-        "[mcp_servers.sastra-live-monitor]\n"
-        f"command = {json.dumps(python, ensure_ascii=False)}\n"
-        f"args = {json.dumps(server_args, ensure_ascii=False)}\n"
-    )
+    connection = codex_connection(app.store.path.parent)
     label(dialog.body, "Copy the command for PowerShell or the TOML for your Codex MCP settings.",
           wraplength=470, justify="left").pack(anchor="w")
     controls = ctk.CTkFrame(dialog.body, fg_color="transparent")
@@ -1326,8 +1385,8 @@ def show_codex_setup(app):
         feedback.configure(text=confirmation, text_color=TEAL)
 
     for title, content, confirmation in (
-        ("Copy PowerShell command", command, "Command copied. Run it in PowerShell."),
-        ("Copy TOML", config, "Configuration copied. Add it to your Codex config.toml."),
+        ("Copy PowerShell command", connection["command"], "Command copied. Run it in PowerShell."),
+        ("Copy TOML", connection["config"], "Configuration copied. Add it to your Codex config.toml."),
     ):
         DashboardButton(controls, title, lambda text=content, msg=confirmation: copy(text, msg),
                         background=PALE_TEAL).pack(side="left", padx=(0, 7))
